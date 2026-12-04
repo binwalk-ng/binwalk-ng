@@ -247,10 +247,7 @@ impl EvaImage {
                 }
             }
         }
-        if self.file_signature.is_some_and(|sig| !sig.valid) {
-            return false;
-        }
-        true
+        !self.file_signature.is_some_and(|sig| !sig.valid)
     }
 }
 
