@@ -81,16 +81,17 @@ features = [
 ]
 
 [dev-dependencies]
-gungraun = "0.20.0"
+gungraun = "0.20.1"
 insta = { version = "1.48", features = ["redactions", "yaml"] }
 tempfile = "3.27.0"
 
 [lints.clippy]
-nursery = "warn"
+nursery = { level = "warn", priority = -1 }
 panic = "warn"
 redundant_as_str = "warn"
 redundant_clone = "warn"
 redundant_type_annotations = "warn"
+empty_enums = "allow"
 
 [profile.bench]
 debug = true
