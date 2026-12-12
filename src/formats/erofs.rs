@@ -264,7 +264,7 @@ fn target_is_dir(fs: &Filesystem, parent_rel: &Path, target: &[u8]) -> bool {
         .is_ok_and(|inode| inode.file_type() == FileType::Dir)
 }
 
-struct SliceDevice(Arc<[u8]>);
+struct SliceDevice(Vec<u8>);
 
 impl BlockRead for SliceDevice {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), fs_core::Error> {
@@ -353,7 +353,7 @@ pub fn extract_erofs(
     result.size = Some(image_size);
 
     let image = &erofs_data[..image_size];
-    let device = Arc::new(SliceDevice(Arc::from(image)));
+    let device = Arc::new(SliceDevice(image.to_vec()));
     let fs = match Filesystem::open(device as Arc<dyn BlockRead>) {
         Ok(fs) => fs,
         Err(e) => {
