@@ -231,6 +231,12 @@ pub struct ProcInfo {
 /// where the attacker controls archive contents but not concurrent filesystem activity —
 /// but `Chroot` is not safe to use against an actively adversarial, concurrently-mutated
 /// filesystem.
+#[derive(Debug, Clone, Copy)]
+enum SymlinkKind {
+    Any,
+    Directory,
+}
+
 #[derive(Debug, Clone)]
 pub struct Chroot {
     /// The chroot directory passed to Chroot::new
@@ -1076,9 +1082,30 @@ impl Chroot {
         symlink_path: impl AsRef<Path>,
         target_path: impl AsRef<Path>,
     ) -> bool {
-        let symlink = symlink_path.as_ref();
-        let target = target_path.as_ref();
+        self.create_symlink_inner(
+            symlink_path.as_ref(),
+            target_path.as_ref(),
+            SymlinkKind::Any,
+        )
+    }
 
+    /// Creates a symbolic link in the chroot directory that is known to point
+    /// at a directory; identical to [`Chroot::create_symlink`] on Unix, and on
+    /// Windows creates a directory symlink (a file symlink would not traverse
+    /// to a directory created later).
+    pub fn create_directory_symlink(
+        &self,
+        symlink_path: impl AsRef<Path>,
+        target_path: impl AsRef<Path>,
+    ) -> bool {
+        self.create_symlink_inner(
+            symlink_path.as_ref(),
+            target_path.as_ref(),
+            SymlinkKind::Directory,
+        )
+    }
+
+    fn create_symlink_inner(&self, symlink: &Path, target: &Path, _kind: SymlinkKind) -> bool {
         // Resolve where the symlink will be placed, following its parent directories
         // physically but keeping the leaf literal (the link itself must not be followed).
         // Refuse if its parent escapes the chroot via a symlink.
@@ -1093,7 +1120,9 @@ impl Chroot {
             }
         };
 
-        let safe_target_base = if target.is_absolute() {
+        // `has_root` covers rooted-but-not-absolute paths such as "/file" on
+        // Windows (no drive prefix), which are still archive-absolute targets.
+        let safe_target_base = if target.is_absolute() || target.has_root() {
             self.chrooted_path(target)
         } else {
             // Relative target → resolve relative to symlink's parent
@@ -1121,6 +1150,10 @@ impl Chroot {
         // '/'), so the final link never starts with '/' and stays chroot-contained.
         relative_target.push(target_inside.strip_prefix("/").unwrap_or(&target_inside));
 
+        if relative_target.as_os_str().is_empty() {
+            relative_target.push(".");
+        }
+
         // Create the symlink
 
         #[cfg(unix)]
@@ -1136,17 +1169,20 @@ impl Chroot {
 
         #[cfg(windows)]
         {
-            // Windows needs to know whether it's a file or directory symlink
-            // But most chroot-like environments are Unix-like, so often people
-            // just use symlink_file() or always use symlink_dir() — choose wisely
-
-            // try file symlink first
-            if let Ok(()) = std::os::windows::fs::symlink_file(&relative_target, &safe_symlink) {
-                return true;
-            }
-
-            // try directory symlink if file failed
-            match std::os::windows::fs::symlink_dir(&relative_target, &safe_symlink) {
+            // Windows needs to know whether it's a file or directory symlink;
+            // a directory link created as a file link stops working if the
+            // target directory appears later, so honor the caller's known kind.
+            let result = match _kind {
+                SymlinkKind::Directory => {
+                    std::os::windows::fs::symlink_dir(&relative_target, &safe_symlink)
+                }
+                SymlinkKind::Any => {
+                    std::os::windows::fs::symlink_file(&relative_target, &safe_symlink).or_else(
+                        |_| std::os::windows::fs::symlink_dir(&relative_target, &safe_symlink),
+                    )
+                }
+            };
+            match result {
                 Ok(()) => true,
                 Err(e) => {
                     error!("Failed to create symlink {symlink:?} -> {target:?} : {e}");
@@ -1967,6 +2003,20 @@ mod chroot_security_tests {
             "link target {on_disk_target:?} must be relative, not host-absolute"
         );
         assert_eq!(on_disk_target, Path::new("etc/passwd"));
+    }
+
+    /// A root-level link to "/" must become "." (the chroot root itself), not an
+    /// empty target, which symlink creation rejects.
+    #[test]
+    fn root_symlink_to_slash_is_dot() {
+        let dir = tempfile::tempdir().unwrap();
+        let chroot = Chroot::new(dir.path());
+
+        assert!(chroot.create_symlink("link", "/"));
+
+        let on_disk_target = fs::read_link(dir.path().join("link")).unwrap();
+        assert_eq!(on_disk_target, Path::new("."));
+        assert!(fs::metadata(dir.path().join("link")).unwrap().is_dir());
     }
 
     /// A relative symlink resolves to its target within the chroot (reading through

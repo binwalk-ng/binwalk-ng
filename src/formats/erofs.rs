@@ -246,6 +246,24 @@ impl std::io::Read for InodeReader<'_> {
     }
 }
 
+fn target_is_dir(fs: &Filesystem, parent_rel: &Path, target: &[u8]) -> bool {
+    let Ok(target_str) = std::str::from_utf8(target) else {
+        return false;
+    };
+    let Some(parent_str) = parent_rel.to_str() else {
+        return false;
+    };
+    let path = if target_str.starts_with('/') {
+        target_str.to_owned()
+    } else if parent_str.is_empty() {
+        format!("/{target_str}")
+    } else {
+        format!("/{parent_str}/{target_str}")
+    };
+    fs.resolve_path(&path, true)
+        .is_ok_and(|inode| inode.file_type() == FileType::Dir)
+}
+
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
@@ -348,23 +366,24 @@ pub fn extract_erofs(
         }
     };
 
-    // Dry run: parsing/opening was successful.
-    let Some(output_directory) = output_directory else {
-        result.success = true;
-        return result;
-    };
-
-    let chroot = Chroot::new(output_directory.join(OUT_DIR));
+    // A dry run (`output_directory` is `None`) walks and reads the whole
+    // tree exactly like a real extraction, just without writing anything.
+    let chroot = output_directory.map(|dir| Chroot::new(dir.join(OUT_DIR)));
     let mut had_error = false;
     let mut visited_dirs = HashSet::from([root.nid]);
     let mut stack = vec![(root, PathBuf::new())];
 
     while let Some((inode, rel_path)) = stack.pop() {
-        let out_path = chroot.safe_path_join("", &rel_path);
+        let out_path = chroot
+            .as_ref()
+            .map(|chroot| chroot.safe_path_join("", &rel_path));
 
         match inode.file_type() {
             FileType::Dir => {
-                if !rel_path.as_os_str().is_empty() && !chroot.create_directory(&out_path) {
+                if let Some(chroot) = &chroot
+                    && !rel_path.as_os_str().is_empty()
+                    && !chroot.create_directory(out_path.as_ref().unwrap())
+                {
                     had_error = true;
                 }
 
@@ -397,47 +416,64 @@ pub fn extract_erofs(
                         }
                     }
                     Err(e) => {
-                        warn!("Failed to read EROFS directory {}: {e}", out_path.display());
+                        warn!("Failed to read EROFS directory {}: {e}", rel_path.display());
                         had_error = true;
                     }
                 }
             }
             FileType::RegularFile => {
-                let mut writer = match chroot.create_file_writer(&out_path) {
-                    Some(w) => w,
-                    None => {
-                        had_error = true;
-                        continue;
-                    }
-                };
-
                 let mut reader = InodeReader {
                     fs: &fs,
                     inode: &inode,
                     offset: 0,
                 };
-                if let Err(e) = std::io::copy(&mut reader, &mut writer) {
-                    warn!("Failed to extract EROFS file {}: {e}", out_path.display());
+                let copy_result = match &chroot {
+                    Some(chroot) => match chroot.create_file_writer(out_path.as_ref().unwrap()) {
+                        Some(mut writer) => std::io::copy(&mut reader, &mut writer),
+                        None => {
+                            had_error = true;
+                            continue;
+                        }
+                    },
+                    None => std::io::copy(&mut reader, &mut std::io::sink()),
+                };
+                if let Err(e) = copy_result {
+                    warn!("Failed to extract EROFS file {}: {e}", rel_path.display());
                     had_error = true;
                     continue;
                 }
 
-                chroot.set_mode(&out_path, u32::from(inode.mode & 0o7777));
+                if let Some(chroot) = &chroot
+                    && !chroot.set_mode(out_path.as_ref().unwrap(), u32::from(inode.mode & 0o7777))
+                {
+                    had_error = true;
+                }
             }
             FileType::Symlink => match fs.read_symlink_target(&inode) {
                 Ok(target) => {
-                    let target_path = path_from_bytes(&target);
-                    if !chroot.create_symlink(&out_path, &target_path) {
-                        had_error = true;
+                    if let Some(chroot) = &chroot {
+                        let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+                        let target_path = path_from_bytes(&target);
+                        let created = if target_is_dir(&fs, parent_rel, &target) {
+                            chroot
+                                .create_directory_symlink(out_path.as_ref().unwrap(), &target_path)
+                        } else {
+                            chroot.create_symlink(out_path.as_ref().unwrap(), &target_path)
+                        };
+                        if !created {
+                            had_error = true;
+                        }
                     }
                 }
                 Err(e) => {
-                    warn!("Failed to read EROFS symlink {}: {e}", out_path.display());
+                    warn!("Failed to read EROFS symlink {}: {e}", rel_path.display());
                     had_error = true;
                 }
             },
             FileType::Fifo => {
-                if !chroot.create_fifo(&out_path) {
+                if let Some(chroot) = &chroot
+                    && !chroot.create_fifo(out_path.as_ref().unwrap())
+                {
                     had_error = true;
                 }
             }
@@ -445,31 +481,43 @@ pub fn extract_erofs(
                 let Some((major, minor)) = inode.rdev() else {
                     warn!(
                         "EROFS device node missing device ids: {}",
-                        out_path.display()
+                        rel_path.display()
                     );
                     had_error = true;
                     continue;
                 };
 
-                let created = if inode.file_type() == FileType::ChrDev {
-                    chroot.create_character_device(&out_path, major as usize, minor as usize)
-                } else {
-                    chroot.create_block_device(&out_path, major as usize, minor as usize)
-                };
+                if let Some(chroot) = &chroot {
+                    let created = if inode.file_type() == FileType::ChrDev {
+                        chroot.create_character_device(
+                            out_path.as_ref().unwrap(),
+                            major as usize,
+                            minor as usize,
+                        )
+                    } else {
+                        chroot.create_block_device(
+                            out_path.as_ref().unwrap(),
+                            major as usize,
+                            minor as usize,
+                        )
+                    };
 
-                if !created {
-                    had_error = true;
+                    if !created {
+                        had_error = true;
+                    }
                 }
             }
             FileType::Sock => {
-                if !chroot.create_socket(&out_path) {
+                if let Some(chroot) = &chroot
+                    && !chroot.create_socket(out_path.as_ref().unwrap())
+                {
                     had_error = true;
                 }
             }
             FileType::Unknown => {
                 warn!(
                     "Skipping EROFS entry with unknown type: {}",
-                    out_path.display()
+                    rel_path.display()
                 );
                 had_error = true;
             }
