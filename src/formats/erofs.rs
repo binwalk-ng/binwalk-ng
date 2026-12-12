@@ -2,11 +2,11 @@ use crate::common::epoch_to_string;
 use crate::extractors::{Chroot, ExtractionResult, Extractor, ExtractorType};
 use crate::signatures::{CONFIDENCE_HIGH, SignatureError, SignatureResult};
 use crate::structures::StructureError;
-use crc32c::crc32c;
+use crc32c::crc32c_append;
 use erofs_rs::EroFS;
 use erofs_rs::backend::SliceImage;
 use erofs_rs::types::DirentFileType;
-use log::debug;
+use log::{debug, error, warn};
 use std::path::Path;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LE, Unaligned};
 
@@ -35,8 +35,7 @@ const EROFS_FEATURE_COMPAT_SB_CHKSUM: u32 = 0x0000_0001;
 
 /// Parse and validate an EROFS image
 pub fn erofs_parser(file_data: &[u8], offset: usize) -> Result<SignatureResult, SignatureError> {
-    // The magic lives SUPERBLOCK_OFFSET bytes into the image; a match any earlier
-    // cannot be a valid EROFS superblock (and would underflow the subtraction below).
+    // Magic matches before SUPERBLOCK_OFFSET cannot be a valid superblock.
     if offset < SUPERBLOCK_OFFSET {
         return Err(SignatureError);
     }
@@ -66,13 +65,10 @@ pub fn erofs_parser(file_data: &[u8], offset: usize) -> Result<SignatureResult, 
             format!(", volume name: \"{}\"", header.volume_name)
         };
 
-        let build_time = if header.build_time == 0 {
-            String::new()
+        let build_time = if header.build_time > 0 {
+            format!(", build time: {}", epoch_to_string(header.build_time))
         } else {
-            format!(
-                ", build time: {}",
-                epoch_to_string(header.build_time as i64)
-            )
+            String::new()
         };
 
         let size_info = header
@@ -80,7 +76,7 @@ pub fn erofs_parser(file_data: &[u8], offset: usize) -> Result<SignatureResult, 
             .map_or_else(String::new, |size| format!(", total size: {} bytes", size));
 
         result.description = format!(
-            "{}, {} block size, {} blocks, {} inodes{}{}{}",
+            "{}, {} block size, block count: {}, inode count: {}{}{}{}",
             result.description,
             header.block_size,
             header.block_count,
@@ -98,19 +94,19 @@ pub fn erofs_parser(file_data: &[u8], offset: usize) -> Result<SignatureResult, 
 
 /// Stores useful EROFS header information
 #[derive(Debug, Default, Clone)]
-pub struct ErofsHeader {
+pub struct EROFSHeader {
     pub block_size: usize,
     pub block_count: usize,
     /// Total image size in bytes, when known.
     pub image_size: Option<usize>,
     pub inode_count: u64,
-    pub build_time: u64,
+    pub build_time: i64,
     pub volume_name: String,
 }
 
 #[derive(FromBytes, KnownLayout, Unaligned, Immutable)]
 #[repr(C, packed)]
-struct ErofsSuperBlock {
+struct EROFSSuperBlock {
     magic: zerocopy::U32<LE>,
     checksum: zerocopy::U32<LE>,
     feature_compat: zerocopy::U32<LE>,
@@ -118,7 +114,7 @@ struct ErofsSuperBlock {
     sb_extslots: u8,
     root_nid: zerocopy::U16<LE>,
     inos: zerocopy::U64<LE>,
-    build_time: zerocopy::U64<LE>,
+    build_time: zerocopy::I64<LE>,
     build_time_nsec: zerocopy::U32<LE>,
     blocks: zerocopy::U32<LE>,
     meta_blkaddr: zerocopy::U32<LE>,
@@ -126,7 +122,7 @@ struct ErofsSuperBlock {
     uuid: [u8; 16],
     volume_name: [u8; 16],
     feature_incompat: zerocopy::U32<LE>,
-    union1: zerocopy::U16<LE>,
+    compr_algs: zerocopy::U16<LE>,
     extra_devices: zerocopy::U16<LE>,
     devt_slotoff: zerocopy::U16<LE>,
     dirblkbits: u8,
@@ -135,15 +131,20 @@ struct ErofsSuperBlock {
     packed_nid: zerocopy::U64<LE>,
     xattr_filter_reserved: u8,
     reserved: [u8; 3],
-    build_time_epoch: zerocopy::U64<LE>,
-    rootnid_8b: zerocopy::U64<LE>,
-    reserved2: zerocopy::U32<LE>,
+    build_time_add: zerocopy::U32<LE>,
+    root_nid_wide: zerocopy::U64<LE>,
+    reserved2: zerocopy::U64<LE>,
 }
 
-const _: () = assert!(std::mem::size_of::<ErofsSuperBlock>() == SUPERBLOCK_SIZE);
+// The on-disk superblock is 128 bytes; pin the struct to the layout the format
+// specifies so reshuffling the fields cannot silently change it.
+const _: () = assert!(
+    std::mem::size_of::<EROFSSuperBlock>() == SUPERBLOCK_SIZE,
+    "Superblock struct must match the on-disk EROFS superblock size"
+);
 
 /// Parse an EROFS superblock
-pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<ErofsHeader, StructureError> {
+pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<EROFSHeader, StructureError> {
     const EXPECTED_MAGIC: u32 = 0xE0F5_E1E2;
 
     let sb_offset_end = SUPERBLOCK_OFFSET + SUPERBLOCK_SIZE;
@@ -151,7 +152,7 @@ pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<ErofsHeader, StructureErr
         .get(SUPERBLOCK_OFFSET..sb_offset_end)
         .ok_or(StructureError)?;
 
-    let (sb, _) = ErofsSuperBlock::ref_from_prefix(sb_data).map_err(|_| StructureError)?;
+    let (sb, _) = EROFSSuperBlock::ref_from_prefix(sb_data).map_err(|_| StructureError)?;
 
     if sb.magic.get() != EXPECTED_MAGIC {
         return Err(StructureError);
@@ -164,8 +165,7 @@ pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<ErofsHeader, StructureErr
     let block_size = 1usize << sb.blkszbits;
     let block_count = sb.blocks.get() as usize;
 
-    // blocks may be 0 for dynamically generated images; accept for detection
-    // but only report a size when it is known and sane.
+    // `blocks` may be 0 in dynamically generated images; size is then unknown.
     let image_size = if block_count == 0 {
         None
     } else {
@@ -186,7 +186,6 @@ pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<ErofsHeader, StructureErr
             block_size
         };
 
-        // The checksum range must fit within the reported image when known.
         if let Some(size) = image_size
             && SUPERBLOCK_OFFSET + checksum_len > size
         {
@@ -196,16 +195,17 @@ pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<ErofsHeader, StructureErr
         let checksum_data = erofs_data
             .get(SUPERBLOCK_OFFSET..SUPERBLOCK_OFFSET + checksum_len)
             .ok_or(StructureError)?;
-        let mut bytes = checksum_data.to_vec();
-        bytes[4..8].fill(0);
-        if !crc32c(&bytes) != sb.checksum.get() {
+        let mut checksum = crc32c_append(0, &checksum_data[..4]);
+        checksum = crc32c_append(checksum, &[0, 0, 0, 0]);
+        checksum = crc32c_append(checksum, &checksum_data[8..]);
+        if !checksum != sb.checksum.get() {
             return Err(StructureError);
         }
     }
 
     let volume_name = parse_volume_name(&sb.volume_name);
 
-    Ok(ErofsHeader {
+    Ok(EROFSHeader {
         block_size,
         block_count,
         image_size,
@@ -213,6 +213,19 @@ pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<ErofsHeader, StructureErr
         build_time: sb.build_time.get(),
         volume_name,
     })
+}
+
+/// Permission bits of an inode. `erofs-rs` returns `std::fs::Permissions`
+/// (mode via `PermissionsExt` on Unix), unlike other formats' raw `u32` modes.
+#[cfg(unix)]
+fn inode_mode(inode: &erofs_rs::types::Inode) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    inode.permissions().mode()
+}
+
+#[cfg(not(unix))]
+fn inode_mode(_inode: &erofs_rs::types::Inode) -> u32 {
+    0
 }
 
 fn parse_volume_name(raw: &[u8; 16]) -> String {
@@ -224,16 +237,27 @@ fn parse_volume_name(raw: &[u8; 16]) -> String {
     }
 }
 
-/// Internal extractor for EROFS images.
+/// Describes the internal extractor for EROFS images
+///
+/// ```
+/// use binwalk_ng::extractors::ExtractorType;
+/// use binwalk_ng::formats::erofs::erofs_extractor;
+///
+/// match erofs_extractor().utility {
+///     ExtractorType::None => panic!("Invalid extractor type of None"),
+///     ExtractorType::Internal(func) => println!("Internal extractor OK: {:?}", func),
+///     ExtractorType::External(cmd) => panic!("Unexpected external extractor '{}'", cmd),
+/// }
+/// ```
 pub fn erofs_extractor() -> Extractor {
     Extractor {
-        do_not_recurse: false,
-        utility: ExtractorType::Internal(erofs_extractor_internal),
+        utility: ExtractorType::Internal(extract_erofs),
         ..Default::default()
     }
 }
 
-fn erofs_extractor_internal(
+/// Extract the contents of an EROFS image
+pub fn extract_erofs(
     file_data: &[u8],
     offset: usize,
     output_directory: Option<&Path>,
@@ -251,7 +275,6 @@ fn erofs_extractor_internal(
     };
 
     let Some(image_size) = header.image_size else {
-        // Dynamically generated image with unknown size: detected, but not extractable.
         return result;
     };
 
@@ -264,7 +287,7 @@ fn erofs_extractor_internal(
     let fs = match EroFS::new(SliceImage::new(image)) {
         Ok(fs) => fs,
         Err(e) => {
-            debug!("Failed to open EROFS image: {e}");
+            error!("Failed to open EROFS image: {e}");
             return result;
         }
     };
@@ -283,7 +306,7 @@ fn erofs_extractor_internal(
     let walker = match fs.walk_dir("/") {
         Ok(w) => w,
         Err(e) => {
-            debug!("Failed to walk EROFS image: {e}");
+            error!("Failed to walk EROFS image: {e}");
             return result;
         }
     };
@@ -294,7 +317,7 @@ fn erofs_extractor_internal(
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                debug!("Failed to read EROFS directory entry: {e}");
+                warn!("Failed to read EROFS directory entry: {e}");
                 had_error = true;
                 continue;
             }
@@ -311,7 +334,7 @@ fn erofs_extractor_internal(
         }
 
         if rel_str.split('/').any(|c| c == "..") {
-            debug!("Skipping EROFS path with unsafe component: {rel_str}");
+            warn!("Skipping EROFS path with unsafe component: {rel_str}");
             had_error = true;
             continue;
         }
@@ -327,7 +350,7 @@ fn erofs_extractor_internal(
                 let mut file = match fs.open_inode_file(inode) {
                     Ok(f) => f,
                     Err(e) => {
-                        debug!("Failed to open EROFS file {}: {e}", out_path.display());
+                        warn!("Failed to open EROFS file {}: {e}", out_path.display());
                         had_error = true;
                         continue;
                     }
@@ -342,32 +365,26 @@ fn erofs_extractor_internal(
                 };
 
                 if let Err(e) = std::io::copy(&mut file, &mut writer) {
-                    debug!("Failed to extract EROFS file {}: {e}", out_path.display());
+                    warn!("Failed to extract EROFS file {}: {e}", out_path.display());
                     had_error = true;
                     continue;
                 }
 
-                // Best-effort permission preservation on Unix platforms.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = inode.permissions().mode();
-                    if mode != 0 {
-                        let _ = chroot.set_mode(out_path.as_path(), mode);
-                    }
+                let mode = inode_mode(&inode);
+                if mode != 0 {
+                    chroot.set_mode(out_path.as_path(), mode);
                 }
             }
             DirentFileType::Symlink => {
                 let target = match fs.read_link_inode(inode) {
                     Ok(t) => t,
                     Err(e) => {
-                        debug!("Failed to read EROFS symlink {}: {e}", out_path.display());
+                        warn!("Failed to read EROFS symlink {}: {e}", out_path.display());
                         had_error = true;
                         continue;
                     }
                 };
                 let target_str = target.to_string_lossy();
-                // Chroot API: create_symlink(symlink_path, target_path)
                 if !chroot.create_symlink(out_path.as_path(), target_str.as_ref()) {
                     had_error = true;
                 }
@@ -379,7 +396,7 @@ fn erofs_extractor_internal(
             }
             DirentFileType::CharacterDevice | DirentFileType::BlockDevice => {
                 let Some((major, minor)) = inode.device() else {
-                    debug!(
+                    warn!(
                         "EROFS device node missing device ids: {}",
                         out_path.display()
                     );
@@ -420,95 +437,79 @@ fn erofs_extractor_internal(
 mod tests {
     use super::*;
 
-    fn make_image(
-        block_size: usize,
-        blocks: u32,
-        feature_compat: u32,
-        volume_name: &[u8],
-    ) -> Vec<u8> {
-        let mut img = vec![0u8; block_size * blocks as usize];
-        let blkszbits = (block_size as u32).trailing_zeros() as u8;
-        // superblock at offset 1024
-        let sb = &mut img[SUPERBLOCK_OFFSET..SUPERBLOCK_OFFSET + SUPERBLOCK_SIZE];
-        sb[0..4].copy_from_slice(&0xE0F5_E1E2u32.to_le_bytes()); // magic
-        sb[4..8].copy_from_slice(&0u32.to_le_bytes()); // checksum placeholder
-        sb[8..12].copy_from_slice(&feature_compat.to_le_bytes());
-        sb[12] = blkszbits;
-        sb[13] = 0; // sb_extslots
-        sb[16..24].copy_from_slice(&2u64.to_le_bytes()); // inos
-        sb[24..32].copy_from_slice(&1_700_000_000u64.to_le_bytes()); // build_time
-        sb[36..40].copy_from_slice(&blocks.to_le_bytes());
-        let name_len = volume_name.len().min(16);
-        sb[64..64 + name_len].copy_from_slice(&volume_name[..name_len]);
-
-        if feature_compat & EROFS_FEATURE_COMPAT_SB_CHKSUM != 0 {
-            let checksum_len = block_size - SUPERBLOCK_OFFSET;
-            let mut bytes = img[SUPERBLOCK_OFFSET..SUPERBLOCK_OFFSET + checksum_len].to_vec();
-            bytes[4..8].fill(0);
-            let checksum = !crc32c(&bytes);
-            img[SUPERBLOCK_OFFSET + 4..SUPERBLOCK_OFFSET + 8]
-                .copy_from_slice(&checksum.to_le_bytes());
-        }
-
-        img
-    }
+    /// The shared test fixture: the samples repo's EROFS image
+    /// `erofs.image` (see that repo's generate_samples.py: `mkfs.erofs`
+    /// with a pinned UUID and build time over a fixed `docs/` tree).
+    const FIXTURE: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/testdata/samples/erofs.image"
+    ));
 
     #[test]
-    fn parse_valid_superblock_with_checksum() {
-        let img = make_image(4096, 2, EROFS_FEATURE_COMPAT_SB_CHKSUM, b"testvol");
-        let header = parse_erofs_header(&img).expect("valid erofs header");
+    fn parse_fixture_superblock_with_checksum() {
+        // The fixture's stored checksum was computed by mkfs.erofs, so
+        // accepting it validates the checksum algorithm (range and
+        // inversion) against a real image, not against this module's
+        // own formula.
+        let header = parse_erofs_header(FIXTURE).expect("valid erofs header");
         assert_eq!(header.block_size, 4096);
-        assert_eq!(header.block_count, 2);
-        assert_eq!(header.image_size, Some(8192));
+        assert_eq!(header.block_count, 105);
+        assert_eq!(header.image_size, Some(430_080));
+        assert_eq!(header.inode_count, 5);
         assert_eq!(header.volume_name, "testvol");
-        assert_eq!(header.build_time, 1_700_000_000);
+        assert_eq!(header.build_time, 1_746_027_123);
     }
 
     #[test]
-    fn parse_valid_superblock_without_checksum_feature() {
-        let img = make_image(4096, 2, 0, b"nocsum");
+    fn parse_fixture_without_checksum_feature() {
+        // Clear EROFS_FEATURE_COMPAT_SB_CHKSUM in feature_compat
+        // (superblock offset 8), leaving the stored checksum untouched:
+        // verification must be skipped rather than fail.
+        let mut img = FIXTURE.to_vec();
+        let feature_offset = SUPERBLOCK_OFFSET + 8;
+        let feature =
+            u32::from_le_bytes(img[feature_offset..feature_offset + 4].try_into().unwrap());
+        img[feature_offset..feature_offset + 4]
+            .copy_from_slice(&(feature & !EROFS_FEATURE_COMPAT_SB_CHKSUM).to_le_bytes());
+
         let header = parse_erofs_header(&img).expect("valid erofs header without checksum feature");
-        assert_eq!(header.image_size, Some(8192));
-        assert_eq!(header.volume_name, "nocsum");
+        assert_eq!(header.image_size, Some(430_080));
+        assert_eq!(header.volume_name, "testvol");
     }
 
     #[test]
-    fn parse_rejects_bad_checksum() {
-        let mut img = make_image(4096, 2, EROFS_FEATURE_COMPAT_SB_CHKSUM, b"bad");
-        // corrupt checksum
-        img[SUPERBLOCK_OFFSET + 4] ^= 0xFF;
+    fn parse_rejects_corrupted_superblock() {
+        let mut img = FIXTURE.to_vec();
+        // Flip a byte in the volume name (inside the checksummed range,
+        // outside the checksum field): the stored checksum must no
+        // longer match.
+        img[SUPERBLOCK_OFFSET + 64] ^= 0xFF;
         assert!(parse_erofs_header(&img).is_err());
     }
 
     #[test]
     fn parse_rejects_truncated_image() {
-        let img = make_image(4096, 2, EROFS_FEATURE_COMPAT_SB_CHKSUM, b"trunc");
-        // truncate so checksum range / image is incomplete
-        let truncated = &img[..2000];
-        // checksum range requires 3072 bytes from offset 1024 => 4096 total
-        assert!(parse_erofs_header(truncated).is_err());
+        // The checksum range spans the first filesystem block, so an
+        // image cut short inside it must be rejected.
+        assert!(parse_erofs_header(&FIXTURE[..2000]).is_err());
     }
 
     #[test]
     fn parser_finds_embedded_offset() {
         let mut img = vec![0u8; 512];
-        img.extend_from_slice(&make_image(
-            4096,
-            1,
-            EROFS_FEATURE_COMPAT_SB_CHKSUM,
-            b"embed",
-        ));
+        img.extend_from_slice(FIXTURE);
+
         let result =
             erofs_parser(&img, 512 + SUPERBLOCK_OFFSET).expect("should parse embedded erofs");
         assert_eq!(result.offset, 512);
-        assert_eq!(result.size, 4096);
+        assert_eq!(result.size, 430_080);
         assert!(result.description.contains("EROFS filesystem"));
-        assert!(result.description.contains("volume name: \"embed\""));
+        assert!(result.description.contains("volume name: \"testvol\""));
     }
 
     #[test]
     fn parser_rejects_bad_magic() {
-        let mut img = make_image(4096, 1, 0, b"badmagic");
+        let mut img = FIXTURE.to_vec();
         img[SUPERBLOCK_OFFSET] = 0x00;
         assert!(parse_erofs_header(&img).is_err());
     }

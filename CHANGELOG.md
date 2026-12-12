@@ -17,6 +17,8 @@ All notable changes to binwalk-ng are recorded here. Versions up to and includin
 
 - QNX IFS images are detected and extracted without external tools, including
   bootable images, compressed images, and bare `imagefs` filesystems.
+- EROFS images are detected and extracted in-process, using the
+  [`erofs-rs`](https://crates.io/crates/erofs-rs) crate.
 
 ## 4.0.0 — 2026-09-29
 
