@@ -253,20 +253,20 @@ fn target_is_dir(fs: &Filesystem, parent_rel: &Path, target: &[u8]) -> bool {
     let Some(parent_str) = parent_rel.to_str() else {
         return false;
     };
-    let path = if target_str.starts_with('/') {
-        target_str.to_owned()
+    let path: std::borrow::Cow<'_, str> = if target_str.starts_with('/') {
+        std::borrow::Cow::Borrowed(target_str)
     } else if parent_str.is_empty() {
-        format!("/{target_str}")
+        std::borrow::Cow::Owned(format!("/{target_str}"))
     } else {
-        format!("/{parent_str}/{target_str}")
+        std::borrow::Cow::Owned(format!("/{parent_str}/{target_str}"))
     };
     fs.resolve_path(&path, true)
         .is_ok_and(|inode| inode.file_type() == FileType::Dir)
 }
 
-struct SliceDevice(Vec<u8>);
+struct SliceDevice<'a>(&'a [u8]);
 
-impl BlockRead for SliceDevice {
+impl BlockRead for SliceDevice<'_> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), fs_core::Error> {
         let short_read = || fs_core::Error::ShortRead {
             offset,
@@ -285,15 +285,15 @@ impl BlockRead for SliceDevice {
     }
 }
 
-fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
     }
     #[cfg(not(unix))]
     {
-        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
@@ -353,8 +353,11 @@ pub fn extract_erofs(
     result.size = Some(image_size);
 
     let image = &erofs_data[..image_size];
-    let device = Arc::new(SliceDevice(image.to_vec()));
-    let fs = match Filesystem::open(device as Arc<dyn BlockRead>) {
+    let borrowed: Arc<dyn BlockRead + '_> = Arc::new(SliceDevice(image));
+    // SAFETY: `fs` is dropped before this function returns, while `image`
+    // borrows `file_data`, which outlives the call.
+    let device: Arc<dyn BlockRead> = unsafe { std::mem::transmute(borrowed) };
+    let fs = match Filesystem::open(device) {
         Ok(fs) => fs,
         Err(e) => {
             error!("Failed to open EROFS image: {e}");
@@ -393,30 +396,30 @@ pub fn extract_erofs(
 
                 match fs.read_dir(&inode) {
                     Ok(entries) => {
-                        let mut children = Vec::new();
-                        for entry in entries {
+                        for entry in entries.into_iter().rev() {
                             if entry.name == b"." || entry.name == b".." {
                                 continue;
                             }
+                            let child_rel = rel_path.join(path_from_bytes(entry.name));
                             match fs.read_inode(entry.nid) {
                                 Ok(child) => {
-                                    children
-                                        .push((child, rel_path.join(path_from_bytes(&entry.name))));
+                                    if child.file_type() == FileType::Dir
+                                        && !visited_dirs.insert(child.nid)
+                                    {
+                                        warn!(
+                                            "Skipping cyclic EROFS directory at {}",
+                                            child_rel.display()
+                                        );
+                                        had_error = true;
+                                        continue;
+                                    }
+                                    stack.push((child, child_rel));
                                 }
                                 Err(e) => {
                                     warn!("Failed to read EROFS inode {}: {e}", entry.nid);
                                     had_error = true;
                                 }
                             }
-                        }
-                        for (child, child_rel) in children.into_iter().rev() {
-                            if child.file_type() == FileType::Dir && !visited_dirs.insert(child.nid)
-                            {
-                                warn!("Skipping cyclic EROFS directory at {}", child_rel.display());
-                                had_error = true;
-                                continue;
-                            }
-                            stack.push((child, child_rel));
                         }
                     }
                     Err(e) => {
@@ -457,8 +460,9 @@ pub fn extract_erofs(
                 Ok(target) => {
                     if let Some(chroot) = &chroot {
                         let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
-                        let target_path = path_from_bytes(&target);
-                        let created = if target_is_dir(&fs, parent_rel, &target) {
+                        let is_dir = target_is_dir(&fs, parent_rel, &target);
+                        let target_path = path_from_bytes(target);
+                        let created = if is_dir {
                             chroot
                                 .create_directory_symlink(out_path.as_ref().unwrap(), &target_path)
                         } else {
