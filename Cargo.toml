@@ -60,6 +60,8 @@ plotters = { version = "0.3.7", default-features = false, features = ["ab_glyph"
 qnx-ifs = "0.2.0"
 rars = "0.13.0"
 rayon = "1.12"
+rust-fs-core = "0.5"
+rust-fs-erofs = "0.7"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 tar = "0.4"

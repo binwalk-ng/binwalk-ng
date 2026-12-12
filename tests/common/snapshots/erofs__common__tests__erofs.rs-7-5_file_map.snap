@@ -1,0 +1,12 @@
+---
+source: tests/common/mod.rs
+expression: results.file_map
+---
+- offset: 0
+  id: "[uuid]"
+  size: 430080
+  name: erofs
+  confidence: 250
+  description: "EROFS filesystem, 4096 block size, block count: 105, inode count: 5, volume name: \"testvol\", build time: 2025-04-30 15:32:03, total size: 430080 bytes"
+  always_display: false
+  extraction_declined: false
