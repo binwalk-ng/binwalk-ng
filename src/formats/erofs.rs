@@ -3,11 +3,13 @@ use crate::extractors::{Chroot, ExtractionResult, Extractor, ExtractorType};
 use crate::signatures::{CONFIDENCE_HIGH, SignatureError, SignatureResult};
 use crate::structures::StructureError;
 use crc32c::crc32c_append;
-use erofs_rs::EroFS;
-use erofs_rs::backend::SliceImage;
-use erofs_rs::types::DirentFileType;
-use log::{debug, error, warn};
-use std::path::Path;
+use fs_core::{BlockRead, CallbackDevice};
+use fs_erofs::{FileType, Filesystem};
+use log::{error, warn};
+use std::collections::HashSet;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LE, Unaligned};
 
 /// Human readable description
@@ -177,8 +179,9 @@ pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<EROFSHeader, StructureErr
     };
 
     // Verify the superblock checksum only when the feature bit is set.
-    // EROFS stores a CRC32C over the superblock region through the end of the
-    // first filesystem block (with the checksum field zeroed) as !crc32c(bytes).
+    // The stored value is !crc32c over the bytes from the superblock to the
+    // end of its block (the whole block when block_size <= SUPERBLOCK_OFFSET),
+    // with the checksum field zeroed.
     if sb.feature_compat.get() & EROFS_FEATURE_COMPAT_SB_CHKSUM != 0 {
         let checksum_len = if block_size > SUPERBLOCK_OFFSET {
             block_size - SUPERBLOCK_OFFSET
@@ -205,27 +208,32 @@ pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<EROFSHeader, StructureErr
 
     let volume_name = parse_volume_name(&sb.volume_name);
 
+    let build_time = sb
+        .build_time
+        .get()
+        .checked_add(i64::from(sb.build_time_add.get()))
+        .unwrap_or_else(|| sb.build_time.get());
+
     Ok(EROFSHeader {
         block_size,
         block_count,
         image_size,
         inode_count: sb.inos.get(),
-        build_time: sb.build_time.get(),
+        build_time,
         volume_name,
     })
 }
 
-/// Permission bits of an inode. `erofs-rs` returns `std::fs::Permissions`
-/// (mode via `PermissionsExt` on Unix), unlike other formats' raw `u32` modes.
-#[cfg(unix)]
-fn inode_mode(inode: &erofs_rs::types::Inode) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    inode.permissions().mode()
-}
-
-#[cfg(not(unix))]
-fn inode_mode(_inode: &erofs_rs::types::Inode) -> u32 {
-    0
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 fn parse_volume_name(raw: &[u8; 16]) -> String {
@@ -284,10 +292,36 @@ pub fn extract_erofs(
     result.size = Some(image_size);
 
     let image = &erofs_data[..image_size];
-    let fs = match EroFS::new(SliceImage::new(image)) {
+    let owned: Arc<[u8]> = Arc::from(image);
+    let device = Arc::new(CallbackDevice {
+        size: owned.len() as u64,
+        read: Box::new(move |offset, buf| {
+            let start = usize::try_from(offset)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            let end = start
+                .checked_add(buf.len())
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            let src = owned
+                .get(start..end)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+            buf.copy_from_slice(src);
+            Ok(())
+        }),
+        write: None,
+        flush: None,
+    });
+    let fs = match Filesystem::open(device as Arc<dyn BlockRead>) {
         Ok(fs) => fs,
         Err(e) => {
             error!("Failed to open EROFS image: {e}");
+            return result;
+        }
+    };
+
+    let root = match fs.root_inode() {
+        Ok(inode) => inode,
+        Err(e) => {
+            error!("Failed to read EROFS root inode: {e}");
             return result;
         }
     };
@@ -298,65 +332,56 @@ pub fn extract_erofs(
         return result;
     };
 
-    let chroot = Chroot::new(output_directory);
-    if !chroot.create_directory(OUT_DIR) {
-        return result;
-    }
-
-    let walker = match fs.walk_dir("/") {
-        Ok(w) => w,
-        Err(e) => {
-            error!("Failed to walk EROFS image: {e}");
-            return result;
-        }
-    };
-
+    let chroot = Chroot::new(output_directory.join(OUT_DIR));
     let mut had_error = false;
+    let mut visited_dirs = HashSet::from([root.nid]);
+    let mut stack = vec![(root, PathBuf::new())];
 
-    for entry in walker {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                warn!("Failed to read EROFS directory entry: {e}");
-                had_error = true;
-                continue;
-            }
-        };
+    while let Some((inode, rel_path)) = stack.pop() {
+        let out_path = chroot.safe_path_join("", &rel_path);
 
-        let dir_entry = &entry.dir_entry;
-        let inode = entry.inode;
-
-        let rel_path = dir_entry.path();
-        let rel_str = rel_path.to_string_lossy();
-        let rel_str = rel_str.trim_start_matches('/');
-        if rel_str.is_empty() {
-            continue;
-        }
-
-        if rel_str.split('/').any(|c| c == "..") {
-            warn!("Skipping EROFS path with unsafe component: {rel_str}");
-            had_error = true;
-            continue;
-        }
-        let out_path = chroot.safe_path_join(OUT_DIR, rel_str);
-
-        match dir_entry.file_type() {
-            DirentFileType::Directory => {
-                if !chroot.create_directory(out_path.as_path()) {
+        match inode.file_type() {
+            FileType::Dir => {
+                if !rel_path.as_os_str().is_empty() && !chroot.create_directory(&out_path) {
                     had_error = true;
                 }
-            }
-            DirentFileType::RegularFile => {
-                let mut file = match fs.open_inode_file(inode) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        warn!("Failed to open EROFS file {}: {e}", out_path.display());
-                        had_error = true;
-                        continue;
-                    }
-                };
 
-                let mut writer = match chroot.create_file_writer(out_path.as_path()) {
+                match fs.read_dir(&inode) {
+                    Ok(entries) => {
+                        let mut children = Vec::new();
+                        for entry in entries {
+                            if entry.name == b"." || entry.name == b".." {
+                                continue;
+                            }
+                            match fs.read_inode(entry.nid) {
+                                Ok(child) => {
+                                    children
+                                        .push((child, rel_path.join(path_from_bytes(&entry.name))));
+                                }
+                                Err(e) => {
+                                    warn!("Failed to read EROFS inode {}: {e}", entry.nid);
+                                    had_error = true;
+                                }
+                            }
+                        }
+                        for (child, child_rel) in children.into_iter().rev() {
+                            if child.file_type() == FileType::Dir && !visited_dirs.insert(child.nid)
+                            {
+                                warn!("Skipping cyclic EROFS directory at {}", child_rel.display());
+                                had_error = true;
+                                continue;
+                            }
+                            stack.push((child, child_rel));
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Failed to read EROFS directory {}: {e}", out_path.display());
+                        had_error = true;
+                    }
+                }
+            }
+            FileType::RegularFile => {
+                let mut writer = match chroot.create_file_writer(&out_path) {
                     Some(w) => w,
                     None => {
                         had_error = true;
@@ -364,38 +389,50 @@ pub fn extract_erofs(
                     }
                 };
 
-                if let Err(e) = std::io::copy(&mut file, &mut writer) {
-                    warn!("Failed to extract EROFS file {}: {e}", out_path.display());
-                    had_error = true;
-                    continue;
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut offset = 0u64;
+                let mut failed = false;
+                while offset < inode.size {
+                    let want = usize::try_from((inode.size - offset).min(buf.len() as u64))
+                        .unwrap_or(buf.len());
+                    if let Err(e) = fs.read_file(&inode, offset, &mut buf[..want]) {
+                        warn!("Failed to read EROFS file {}: {e}", out_path.display());
+                        failed = true;
+                        break;
+                    }
+                    if let Err(e) = writer.write_all(&buf[..want]) {
+                        warn!("Failed to extract EROFS file {}: {e}", out_path.display());
+                        failed = true;
+                        break;
+                    }
+                    offset += want as u64;
                 }
 
-                let mode = inode_mode(&inode);
-                if mode != 0 {
-                    chroot.set_mode(out_path.as_path(), mode);
+                if failed {
+                    had_error = true;
+                } else {
+                    chroot.set_mode(&out_path, u32::from(inode.mode & 0o7777));
                 }
             }
-            DirentFileType::Symlink => {
-                let target = match fs.read_link_inode(inode) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        warn!("Failed to read EROFS symlink {}: {e}", out_path.display());
+            FileType::Symlink => match fs.read_symlink_target(&inode) {
+                Ok(target) => {
+                    let target_path = path_from_bytes(&target);
+                    if !chroot.create_symlink(&out_path, &target_path) {
                         had_error = true;
-                        continue;
                     }
-                };
-                let target_str = target.to_string_lossy();
-                if !chroot.create_symlink(out_path.as_path(), target_str.as_ref()) {
+                }
+                Err(e) => {
+                    warn!("Failed to read EROFS symlink {}: {e}", out_path.display());
+                    had_error = true;
+                }
+            },
+            FileType::Fifo => {
+                if !chroot.create_fifo(&out_path) {
                     had_error = true;
                 }
             }
-            DirentFileType::Fifo => {
-                if !chroot.create_fifo(out_path.as_path()) {
-                    had_error = true;
-                }
-            }
-            DirentFileType::CharacterDevice | DirentFileType::BlockDevice => {
-                let Some((major, minor)) = inode.device() else {
+            FileType::ChrDev | FileType::BlkDev => {
+                let Some((major, minor)) = inode.rdev() else {
                     warn!(
                         "EROFS device node missing device ids: {}",
                         out_path.display()
@@ -404,27 +441,27 @@ pub fn extract_erofs(
                     continue;
                 };
 
-                let created = if dir_entry.file_type() == DirentFileType::CharacterDevice {
-                    chroot.create_character_device(
-                        out_path.as_path(),
-                        major as usize,
-                        minor as usize,
-                    )
+                let created = if inode.file_type() == FileType::ChrDev {
+                    chroot.create_character_device(&out_path, major as usize, minor as usize)
                 } else {
-                    chroot.create_block_device(out_path.as_path(), major as usize, minor as usize)
+                    chroot.create_block_device(&out_path, major as usize, minor as usize)
                 };
 
                 if !created {
                     had_error = true;
                 }
             }
-            DirentFileType::Socket => {
-                if !chroot.create_socket(out_path.as_path()) {
+            FileType::Sock => {
+                if !chroot.create_socket(&out_path) {
                     had_error = true;
                 }
             }
-            DirentFileType::Unknown => {
-                debug!("Skipping unknown EROFS entry: {}", out_path.display());
+            FileType::Unknown => {
+                warn!(
+                    "Skipping EROFS entry with unknown type: {}",
+                    out_path.display()
+                );
+                had_error = true;
             }
         }
     }
@@ -505,6 +542,29 @@ mod tests {
         assert_eq!(result.size, 430_080);
         assert!(result.description.contains("EROFS filesystem"));
         assert!(result.description.contains("volume name: \"testvol\""));
+    }
+
+    #[test]
+    fn parse_accepts_1024_byte_blocks() {
+        // blkszbits = 10: the checksum covers block_size bytes starting
+        // at the superblock offset, not block_size - SUPERBLOCK_OFFSET.
+        let mut img = vec![0u8; 4096];
+        let sb = &mut img[SUPERBLOCK_OFFSET..SUPERBLOCK_OFFSET + SUPERBLOCK_SIZE];
+        sb[0..4].copy_from_slice(&0xE0F5_E1E2u32.to_le_bytes());
+        sb[8..12].copy_from_slice(&EROFS_FEATURE_COMPAT_SB_CHKSUM.to_le_bytes());
+        sb[12] = 10;
+        sb[36..40].copy_from_slice(&4u32.to_le_bytes());
+
+        let range = &img[SUPERBLOCK_OFFSET..SUPERBLOCK_OFFSET + 1024];
+        let mut checksum = crc32c_append(0, &range[..4]);
+        checksum = crc32c_append(checksum, &[0, 0, 0, 0]);
+        checksum = crc32c_append(checksum, &range[8..]);
+        img[SUPERBLOCK_OFFSET + 4..SUPERBLOCK_OFFSET + 8]
+            .copy_from_slice(&(!checksum).to_le_bytes());
+
+        let header = parse_erofs_header(&img).expect("valid erofs header");
+        assert_eq!(header.block_size, 1024);
+        assert_eq!(header.image_size, Some(4096));
     }
 
     #[test]

@@ -44,7 +44,6 @@ dejavu = { version = "2.37.0", optional = true }
 delink-ng = { version = "0.2.1", default-features = false }
 entropy = { version = "0.4.3", optional = true }
 env_logger = "0.11.11"
-erofs-rs = { version = "0.3.0", features = ["deflate", "lz4", "lzma", "zstd"] }
 flate2 = "1.1.10"
 hex = "0.4.3"
 jiff = "1.0.1"
@@ -61,6 +60,8 @@ plotters = { version = "0.3.7", default-features = false, features = ["ab_glyph"
 qnx-ifs = "0.2.0"
 rars = "0.13.0"
 rayon = "1.12"
+rust-fs-core = "0.5"
+rust-fs-erofs = "0.7"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 tar = "0.4"
