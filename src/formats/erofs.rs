@@ -3,7 +3,7 @@ use crate::extractors::{Chroot, ExtractionResult, Extractor, ExtractorType};
 use crate::signatures::{CONFIDENCE_HIGH, SignatureError, SignatureResult};
 use crate::structures::StructureError;
 use crc32c::crc32c_append;
-use fs_core::{BlockRead, CallbackDevice};
+use fs_core::BlockRead;
 use fs_erofs::{FileType, Filesystem};
 use log::{error, warn};
 use std::collections::HashSet;
@@ -264,6 +264,27 @@ fn target_is_dir(fs: &Filesystem, parent_rel: &Path, target: &[u8]) -> bool {
         .is_ok_and(|inode| inode.file_type() == FileType::Dir)
 }
 
+struct SliceDevice(Arc<[u8]>);
+
+impl BlockRead for SliceDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), fs_core::Error> {
+        let short_read = || fs_core::Error::ShortRead {
+            offset,
+            want: buf.len(),
+            got: 0,
+        };
+        let start = usize::try_from(offset).map_err(|_| short_read())?;
+        let end = start.checked_add(buf.len()).ok_or_else(short_read)?;
+        let src = self.0.get(start..end).ok_or_else(short_read)?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.0.len() as u64
+    }
+}
+
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
@@ -332,24 +353,7 @@ pub fn extract_erofs(
     result.size = Some(image_size);
 
     let image = &erofs_data[..image_size];
-    let owned: Arc<[u8]> = Arc::from(image);
-    let device = Arc::new(CallbackDevice {
-        size: owned.len() as u64,
-        read: Box::new(move |offset, buf| {
-            let start = usize::try_from(offset)
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-            let end = start
-                .checked_add(buf.len())
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-            let src = owned
-                .get(start..end)
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
-            buf.copy_from_slice(src);
-            Ok(())
-        }),
-        write: None,
-        flush: None,
-    });
+    let device = Arc::new(SliceDevice(Arc::from(image)));
     let fs = match Filesystem::open(device as Arc<dyn BlockRead>) {
         Ok(fs) => fs,
         Err(e) => {
