@@ -7,7 +7,6 @@ use fs_core::{BlockRead, CallbackDevice};
 use fs_erofs::{FileType, Filesystem};
 use log::{error, warn};
 use std::collections::HashSet;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LE, Unaligned};
@@ -224,6 +223,29 @@ pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<EROFSHeader, StructureErr
     })
 }
 
+/// Streaming reader over an inode, bridging the crate's offset-based
+/// `read_file` API to `std::io::Read` so extraction is a plain `io::copy`.
+struct InodeReader<'a> {
+    fs: &'a Filesystem,
+    inode: &'a fs_erofs::Inode,
+    offset: u64,
+}
+
+impl std::io::Read for InodeReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.offset >= self.inode.size {
+            return Ok(0);
+        }
+        let want = usize::try_from((self.inode.size - self.offset).min(buf.len() as u64))
+            .unwrap_or(buf.len());
+        self.fs
+            .read_file(self.inode, self.offset, &mut buf[..want])
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.offset += want as u64;
+        Ok(want)
+    }
+}
+
 fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
@@ -389,30 +411,18 @@ pub fn extract_erofs(
                     }
                 };
 
-                let mut buf = vec![0u8; 64 * 1024];
-                let mut offset = 0u64;
-                let mut failed = false;
-                while offset < inode.size {
-                    let want = usize::try_from((inode.size - offset).min(buf.len() as u64))
-                        .unwrap_or(buf.len());
-                    if let Err(e) = fs.read_file(&inode, offset, &mut buf[..want]) {
-                        warn!("Failed to read EROFS file {}: {e}", out_path.display());
-                        failed = true;
-                        break;
-                    }
-                    if let Err(e) = writer.write_all(&buf[..want]) {
-                        warn!("Failed to extract EROFS file {}: {e}", out_path.display());
-                        failed = true;
-                        break;
-                    }
-                    offset += want as u64;
+                let mut reader = InodeReader {
+                    fs: &fs,
+                    inode: &inode,
+                    offset: 0,
+                };
+                if let Err(e) = std::io::copy(&mut reader, &mut writer) {
+                    warn!("Failed to extract EROFS file {}: {e}", out_path.display());
+                    had_error = true;
+                    continue;
                 }
 
-                if failed {
-                    had_error = true;
-                } else {
-                    chroot.set_mode(&out_path, u32::from(inode.mode & 0o7777));
-                }
+                chroot.set_mode(&out_path, u32::from(inode.mode & 0o7777));
             }
             FileType::Symlink => match fs.read_symlink_target(&inode) {
                 Ok(target) => {
