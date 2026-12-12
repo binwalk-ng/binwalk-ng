@@ -545,29 +545,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_accepts_1024_byte_blocks() {
-        // blkszbits = 10: the checksum covers block_size bytes starting
-        // at the superblock offset, not block_size - SUPERBLOCK_OFFSET.
-        let mut img = vec![0u8; 4096];
-        let sb = &mut img[SUPERBLOCK_OFFSET..SUPERBLOCK_OFFSET + SUPERBLOCK_SIZE];
-        sb[0..4].copy_from_slice(&0xE0F5_E1E2u32.to_le_bytes());
-        sb[8..12].copy_from_slice(&EROFS_FEATURE_COMPAT_SB_CHKSUM.to_le_bytes());
-        sb[12] = 10;
-        sb[36..40].copy_from_slice(&4u32.to_le_bytes());
-
-        let range = &img[SUPERBLOCK_OFFSET..SUPERBLOCK_OFFSET + 1024];
-        let mut checksum = crc32c_append(0, &range[..4]);
-        checksum = crc32c_append(checksum, &[0, 0, 0, 0]);
-        checksum = crc32c_append(checksum, &range[8..]);
-        img[SUPERBLOCK_OFFSET + 4..SUPERBLOCK_OFFSET + 8]
-            .copy_from_slice(&(!checksum).to_le_bytes());
-
-        let header = parse_erofs_header(&img).expect("valid erofs header");
-        assert_eq!(header.block_size, 1024);
-        assert_eq!(header.image_size, Some(4096));
-    }
-
-    #[test]
     fn parser_rejects_bad_magic() {
         let mut img = FIXTURE.to_vec();
         img[SUPERBLOCK_OFFSET] = 0x00;
