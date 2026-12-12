@@ -2012,7 +2012,7 @@ mod chroot_security_tests {
         let dir = tempfile::tempdir().unwrap();
         let chroot = Chroot::new(dir.path());
 
-        assert!(chroot.create_symlink("link", "/"));
+        assert!(chroot.create_directory_symlink("link", "/"));
 
         let on_disk_target = fs::read_link(dir.path().join("link")).unwrap();
         assert_eq!(on_disk_target, Path::new("."));

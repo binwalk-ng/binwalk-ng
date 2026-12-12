@@ -250,7 +250,12 @@ fn target_is_dir(fs: &Filesystem, parent_rel: &Path, target: &[u8]) -> bool {
     let Ok(target_str) = std::str::from_utf8(target) else {
         return false;
     };
-    let Some(parent_str) = parent_rel.to_str() else {
+    let Some(parent_str) = parent_rel
+        .components()
+        .map(|component| component.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join("/"))
+    else {
         return false;
     };
     let path: std::borrow::Cow<'_, str> = if target_str.starts_with('/') {
@@ -388,7 +393,6 @@ pub fn extract_erofs(
         match inode.file_type() {
             FileType::Dir => {
                 if let Some(chroot) = &chroot
-                    && !rel_path.as_os_str().is_empty()
                     && !chroot.create_directory(out_path.as_ref().unwrap())
                 {
                     had_error = true;
