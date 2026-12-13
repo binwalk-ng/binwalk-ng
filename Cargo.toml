@@ -46,7 +46,7 @@ entropy = { version = "0.4.3", optional = true }
 env_logger = "0.11.11"
 flate2 = "1.1.10"
 hex = "0.4.3"
-jeffers = { version = "0.1.0", default-features = false }
+jeffers = { version = "0.1.1", default-features = false }
 jiff = "1.0.1"
 liblzma = "0.4.8"
 log = "0.4.34"
