@@ -258,8 +258,9 @@ fn extract_jffs2(
     };
 
     // Only the CRC policy and size limits in these options are consulted by
-    // `read_inode_data`; the lenient CRC policy and default size limits match
-    // `jeffers`' own defaults (and Jefferson's non-fatal data-CRC handling).
+    // `read_inode_data`/`write_inode_to_file`; the lenient CRC policy and
+    // default size limits match `jeffers`' own defaults (and Jefferson's
+    // non-fatal data-CRC handling).
     let options = jeffers::ExtractOptions::default();
     let chroot = Chroot::new(output_directory);
     let mut extracted_something = false;
@@ -293,6 +294,11 @@ fn extract_jffs2(
         }
     }
 
+    // Apply directory metadata deepest-first: `jeffers` lists parents before
+    // children, so setting a restrictive mode (e.g. 000) on a parent first
+    // would make the later metadata operations on its children fail.
+    deferred_dir_metadata
+        .sort_by_key(|(path, _, _, _)| std::cmp::Reverse(path.components().count()));
     for (path, mode, uid, gid) in &deferred_dir_metadata {
         chroot.set_ownership(path, *uid, *gid);
         chroot.set_mode(path, *mode);
@@ -346,12 +352,7 @@ fn extract_entry(
             }
             created
         }
-        EntryKind::File => {
-            ensure_parent(chroot, path)
-                && jeffers::fs::read_inode_data(image, view.nodes, u64::from(latest.isize), options)
-                    .ok()
-                    .is_some_and(|data| chroot.create_file(path, &data))
-        }
+        EntryKind::File => extract_regular_file(chroot, image, &view, path, options),
         EntryKind::Symlink => {
             ensure_parent(chroot, path) && extract_symlink(chroot, image, &view, path, options)
         }
@@ -380,6 +381,42 @@ fn extract_entry(
     }
 
     extracted
+}
+
+/// Extracts a regular file by streaming its reconstruction into the output
+/// file, rather than buffering the full logical size in memory (sparse gaps
+/// stay as holes on filesystems that support them, and `write_inode_to_file`
+/// applies the same size limit via `check_size`). On failure the partial
+/// file is removed, preserving the previous all-or-nothing outcome.
+fn extract_regular_file(
+    chroot: &Chroot,
+    image: &[u8],
+    view: &InodeView,
+    path: &Path,
+    options: &jeffers::ExtractOptions,
+) -> bool {
+    if !ensure_parent(chroot, path) {
+        return false;
+    }
+    let Some(mut file) = chroot.create_file_writer(path) else {
+        return false;
+    };
+    if jeffers::fs::write_inode_to_file(
+        &mut file,
+        image,
+        view.nodes,
+        u64::from(view.latest.isize),
+        options,
+    )
+    .is_err()
+    {
+        drop(file);
+        if !chroot.remove_file(path) {
+            warn!("Failed to remove partial JFFS2 file {}", path.display());
+        }
+        return false;
+    }
+    true
 }
 
 /// Extracts a symlink entry. The link target must fit `jeffers`' own symlink
