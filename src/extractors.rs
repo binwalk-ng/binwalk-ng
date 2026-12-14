@@ -884,6 +884,48 @@ impl Chroot {
         false
     }
 
+    /// Removes a regular file in the chroot directory. Removing a file that
+    /// does not exist is a no-op and returns `true`, mirroring `remove_directory`.
+    ///
+    /// ## Example
+    ///
+    /// ```
+    /// # fn main() { #[allow(non_snake_case)] fn _doctest_main_src_extractors_common_rs_417_0() -> Result<(), Box<dyn std::error::Error>> {
+    /// use binwalk_ng::extractors::Chroot;
+    /// # let temp_dir = tempfile::tempdir().unwrap();
+    /// # let chroot_dir = temp_dir.path();
+    ///
+    /// let chroot = Chroot::new(&chroot_dir);
+    /// assert_eq!(chroot.create_file("file.txt", b"data"), true);
+    /// assert_eq!(chroot.remove_file("file.txt"), true);
+    /// assert_eq!(chroot.remove_file("file.txt"), true);
+    /// # Ok(())
+    /// # } _doctest_main_src_extractors_common_rs_417_0(); }
+    /// ```
+    pub fn remove_file(&self, file_path: impl AsRef<Path>) -> bool {
+        // The leaf is kept literal (follow_final = false), matching
+        // remove_directory: act on the file itself, never through a symlink.
+        let safe_file_path: PathBuf = match self.resolve_in_chroot(&file_path, false) {
+            Some(path) => path,
+            None => {
+                error!(
+                    "Refusing to remove file {}: path escapes the chroot via a symlink",
+                    file_path.as_ref().display()
+                );
+                return false;
+            }
+        };
+
+        match fs::remove_file(&safe_file_path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                error!("Failed to delete file {}: {e}", safe_file_path.display());
+                false
+            }
+        }
+    }
+
     /// Set executable permissions on an existing file in the chroot directory.
     ///
     /// ## Example
