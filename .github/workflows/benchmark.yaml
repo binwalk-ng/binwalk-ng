@@ -39,8 +39,23 @@ jobs:
           target: dev
           load: true
           tags: binwalk-ng:dev
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=linux-amd64
+          cache-to: type=gha,mode=max,scope=linux-amd64
+
+      # Cache scope matches ghcr.yaml's linux-amd64 publish build so the
+      # measurement build and the published image reuse each other's layers.
+      - name: Build prod image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: binwalk-ng:prod
+          cache-from: type=gha,scope=linux-amd64
+          cache-to: type=gha,mode=max,scope=linux-amd64
+
+      - name: Measure image and binary sizes
+        run: python3 scripts/size-run.py --image binwalk-ng:prod
 
       - name: Run benchmarks
         run: |
@@ -58,6 +73,7 @@ jobs:
           path: |
             target/bench/results.json
             target/bench/bench.log
+            target/bench/size.json
           if-no-files-found: error
 
   update-baseline:

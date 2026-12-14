@@ -75,6 +75,33 @@ Measurement boundaries (see `benches/gungraun.rs`):
 Because the metrics are one-shot and deterministic, a run has no stddev and the
 old noise-band verdict is gone: the gate is a plain percentage threshold.
 
+## Image and binary sizes
+
+Alongside the gungraun scenarios, CI measures two sizes of the shipped
+artifact for `linux/amd64` (the same arch pinning as `Ir`):
+
+- `binary_bytes` — size of `/usr/local/bin/binwalk` **inside the built prod
+  image** (the Dockerfile build stage's `cargo build --release` output,
+  extracted with `stat` — no separate rebuild, and no bench-profile
+  debuginfo inflation),
+- `image_bytes` — uncompressed size of the final prod image.
+
+`scripts/size-run.py` writes them to `target/bench/size.json`; the baseline
+(`size.json` next to `baseline.json` on the `benchmark-baseline` branch) is
+refreshed on `main` pushes by the same job that refreshes `baseline.json`.
+`scripts/size-compare.py` appends an "Image and binary sizes" section to the
+PR benchmark comment and gates regressions into the same verdict:
+
+- binary size: **+2%** — deterministic for a given source tree (pinned
+  toolchain in `rust-toolchain.toml` + committed `Cargo.lock`), so changes
+  are PR-attributable;
+- image size: **+5%** — looser, because the image also drifts with Ubuntu
+  package updates (`apt-get upgrade` in the Dockerfile) unrelated to the PR;
+  treat it as indicative.
+
+Locally: `docker buildx build --platform linux/amd64 --load -t binwalk-ng:prod .`
+then `python3 scripts/size-run.py --image binwalk-ng:prod`.
+
 ## Running locally
 
 The benchmark environment is the Docker `dev` image (Dockerfile target `dev`),
@@ -127,8 +154,9 @@ benchmark against the previous run's output and reports per-metric deltas.
   - peak live heap: **+10%** (measured under `--threads 4`, where valgrind's
     serialized scheduling can move the peak; treat it as indicative)
 - On pushes to `main` (not PRs or manual runs): the results are pushed to the
-  dedicated `benchmark-baseline` branch (root file `baseline.json`), but only
-  when the metrics actually changed (the JSON is compared byte-for-byte). The
+  dedicated `benchmark-baseline` branch (root files `baseline.json` and
+  `size.json`), but only when the metrics or sizes actually changed (the
+  JSON is compared byte-for-byte). The
   bot never commits to `main`, so every commit on `main` is a code commit that
   CI ran on. PRs fetch the latest baseline from that branch before comparing.
 
