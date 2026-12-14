@@ -136,8 +136,40 @@ def _bench_id_from_dhat_log(name: str, reported: dict[str, int]) -> str | None:
     return candidates[0] if candidates else None
 
 
+def _find_dhat_log(
+    bench_id: str,
+    reported: dict[str, int],
+    output_dirs: dict[str, Path] | None,
+    raw_root: Path,
+) -> Path | None:
+    """Locate the current DHAT log for a benchmark.
+
+    Prefer the benchmark's own `output_dir` from its raw summary (correct
+    under any `CARGO_TARGET_DIR`); fall back to searching `raw_root`.
+    Rotated `.log.old` files never match the `dhat.*.log` glob. When
+    several candidates exist (artifacts from earlier runs/layouts), the
+    newest wins.
+    """
+    candidates: list[Path] = []
+    if output_dirs is not None and bench_id in output_dirs:
+        out_dir = output_dirs[bench_id]
+        if out_dir.is_dir():
+            candidates.extend(out_dir.glob("dhat.*.log"))
+    if not candidates and raw_root.is_dir():
+        candidates.extend(
+            log
+            for log in raw_root.rglob("dhat.*.log")
+            if _bench_id_from_dhat_log(log.name, reported) == bench_id
+        )
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_mtime)
+
+
 def verify_dhat_totals(
-    results: list[dict[str, Any]], raw_root: Path = Path("target/gungraun")
+    results: list[dict[str, Any]],
+    output_dirs: dict[str, Path] | None = None,
+    raw_root: Path = Path("target/gungraun"),
 ) -> None:
     """Fail unless every reported DHAT TotalBytes is the main process's total.
 
@@ -150,30 +182,28 @@ def verify_dhat_totals(
     second line of defence: the reported total must equal the sum of
     `pps[].tb` in the DHAT JSON whose pid matches the log header pid (the
     main process), whatever parser produced the summary.
+
+    `output_dirs` maps benchmark id to the `output_dir` retained from its
+    raw (pre-sanitization) summary, so verification reads the artifacts
+    this run actually produced regardless of `CARGO_TARGET_DIR`; the
+    paths are never written to the published results. When absent, the
+    artifacts are located by searching `raw_root`.
     """
     reported = _reported_dhat_totals(results)
     if not reported:
         return
 
-    # Newest DHAT log per benchmark: artifacts from earlier runs (including
-    # rotated `.log.old` files and older directory layouts) may coexist
-    # under `target/gungraun`.
-    latest: dict[str, Path] = {}
-    if raw_root.is_dir():
-        for log in raw_root.rglob("dhat.*.log"):
-            bench_id = _bench_id_from_dhat_log(log.name, reported)
-            if bench_id not in reported:
-                continue
-            current = latest.get(bench_id)
-            if current is None or log.stat().st_mtime > current.stat().st_mtime:
-                latest[bench_id] = log
-
     errors: list[str] = []
     for bench_id, expected in sorted(reported.items()):
-        log = latest.get(bench_id)
+        log = _find_dhat_log(bench_id, reported, output_dirs, raw_root)
         if log is None:
+            where = (
+                output_dirs[bench_id]
+                if output_dirs is not None and bench_id in output_dirs
+                else raw_root
+            )
             errors.append(
-                f"{bench_id}: no DHAT log found under {raw_root}; "
+                f"{bench_id}: no DHAT log found under {where}; "
                 "cannot verify reported TotalBytes"
             )
             continue
@@ -246,17 +276,27 @@ def main() -> None:
         raise SystemExit(f"ERROR: cargo bench failed (exit {proc.returncode})")
 
     results: list[dict[str, Any]] = []
+    # Retain each raw summary's `output_dir` (dropped by sanitization) so
+    # DHAT verification reads this run's actual artifacts wherever
+    # gungraun wrote them (e.g. under a custom CARGO_TARGET_DIR).
+    output_dirs: dict[str, Path] = {}
     for line in proc.stdout.splitlines():
         line = line.strip()
         if not line:
             continue
         summary = json.loads(line)
+        bench_id = summary.get("id")
+        out_dir = summary.get("output_dir")
+        if bench_id and isinstance(out_dir, str):
+            output_dirs[bench_id] = Path(out_dir)
         results.append(sanitize_summary(summary))
+
+    # Verify before publishing: rejected results must not replace any
+    # previously written `results.json`.
+    verify_dhat_totals(results, output_dirs)
 
     (bench_dir / "results.json").write_text(json.dumps(results, sort_keys=True))
     print(f"Wrote {bench_dir / 'results.json'} ({len(results)} benchmarks)")
-
-    verify_dhat_totals(results)
 
 
 if __name__ == "__main__":
