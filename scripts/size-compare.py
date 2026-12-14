@@ -23,10 +23,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# (size.json key, display label, threshold %)
-METRICS: list[tuple[str, str, float]] = [
-    ("binary_bytes", "binary size", 2.0),
-    ("image_bytes", "docker image size", 5.0),
+# (size.json key, display label, threshold % as int for exact comparison)
+METRICS: list[tuple[str, str, int]] = [
+    ("binary_bytes", "binary size", 2),
+    ("image_bytes", "docker image size", 5),
 ]
 
 
@@ -41,9 +41,21 @@ def fmt_bytes(n: int | None) -> str:
 
 
 def pct(base: int | None, new: int | None) -> float | None:
+    """Display percentage, rounded to 2 decimals. For display only --
+    threshold decisions use exact integer arithmetic in `is_breach`,
+    so e.g. +2.04% is flagged even though it displays near 2%."""
     if base is None or new is None or base == 0:
         return None
-    return round((new - base) / base * 1000) / 10
+    return round((new - base) / base * 10000) / 100
+
+
+def is_breach(base: int, new: int, threshold_pct: int) -> bool:
+    """True iff the increase strictly exceeds `threshold_pct` percent.
+
+    Exact integer comparison: (new-base)*100 > base*threshold_pct.
+    An increase of exactly the threshold is allowed.
+    """
+    return (new - base) * 100 > base * threshold_pct
 
 
 def pct_str(d: float | None) -> str:
@@ -84,7 +96,7 @@ def main() -> None:
             rows.append((label, bv, nv, None, True))
             continue
         d = pct(bv, nv)
-        bad = d is not None and d > threshold
+        bad = bv is not None and is_breach(bv, nv, threshold)
         if bad:
             regressed = True
             warnings.append(f"{label}: +{d}%")
