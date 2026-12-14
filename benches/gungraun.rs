@@ -5,7 +5,10 @@
 //! (7zip, sasquatch, ...) are excluded with `--trace-children=no`, while all
 //! worker threads (binwalk runs with `--threads 4`) are counted because
 //! callgrind collects from process start (`--collect-atstart=yes`,
-//! `EntryPoint::None`).
+//! `EntryPoint::None`). Caveat: `--trace-children=no` only detaches a child
+//! on *successful* `exec()`; a child whose `exec()` fails stays traced until
+//! exit. DHAT totals are therefore taken from the main-process JSON profile
+//! (see `config`), never from the valgrind log summary.
 //!
 //! The workload files (corpus.bin, large.bin) are generated once, at command
 //! collection time (outside valgrind), into `target/gungraun/fixtures` and
@@ -80,13 +83,35 @@ fn binwalk() -> Command {
 /// process (including all threads), instructions only, and run in a fresh
 /// sandbox seeded with the given fixtures.
 fn config(fixtures: &[&str]) -> BinaryBenchmarkConfig {
+    let mut dhat = Dhat::default();
+    // Non-empty frames => gungraun uses its JsonParser (the main-process
+    // DHAT JSON profile) instead of DhatLogfileParser (the first `Total:`
+    // block in the valgrind log). With `--trace-children=no`, a forked
+    // child whose `exec()` fails stays under valgrind and emits a DHAT
+    // summary carrying the parent's counters inherited up to the fork, so
+    // the logfile parser would report a mid-run fork snapshot -- at
+    // whatever point the first failed spawn happens -- as the benchmark
+    // result. "*" matches every leaf frame, so no program points are
+    // dropped and totals are unchanged for runs whose first log block is
+    // the main process. `scripts/bench-run.py` independently verifies the
+    // reported totals against the main-process JSON.
+    dhat.frames(["*"]);
+
     BinaryBenchmarkConfig::default()
         .valgrind_args(["--trace-children=no"])
         .tool(
             Callgrind::with_args(["--collect-atstart=yes", "--cache-sim=no"])
                 .entry_point(EntryPoint::None),
         )
-        .tool(Dhat::default())
+        .tool(dhat)
+        // Gungraun clears the benchmark environment by default (`PATH` is
+        // only preserved for Memcheck), so `Command::new("tool")` lookups
+        // would fall back to glibc's compiled-in `/bin:/usr/bin` and tools
+        // installed in `/usr/local/bin` (pip/make-installed extractors in
+        // the dev image) would never execute -- every such spawn would be
+        // a failed-exec fork. Set the tool directories explicitly so the
+        // benchmark exercises the full extractor toolset of the image.
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
         .sandbox(Sandbox::new(true).fixtures(fixtures.iter().map(|f| fixture(f))))
         .clone()
 }
