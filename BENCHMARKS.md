@@ -30,8 +30,24 @@ Measurement boundaries (see `benches/gungraun.rs`):
 
 - **Child processes are excluded.** Gungraun forces `--trace-children=yes` by
   default; we pass `--trace-children=no`, so extractor subprocesses (7zip,
-  sasquatch, jefferson, ...) run natively and their instructions/memory are not
-  attributed to binwalk.
+  sasquatch, ...) run natively and their instructions/memory are not
+  attributed to binwalk. Caveat: `--trace-children=no` only detaches a child
+  on *successful* `exec()`; a forked child whose `exec()` fails stays under
+  valgrind and emits a DHAT summary with the parent's counters inherited up
+  to the fork. DHAT totals are therefore read from the main-process JSON
+  profile (the harness configures a `frames(["*"])` filter so gungraun uses
+  its JSON parser instead of the first-`Total:`-in-log summary), and
+  `scripts/bench-run.py` verifies the reported `TotalBytes` against that
+  JSON (pid must match the log header) before results are trusted.
+- **The benchmark gets a real `PATH`.** Gungraun clears the environment by
+  default (`PATH` is preserved only for Memcheck), which would make
+  `Command::new("tool")` fall back to `/bin:/usr/bin` and hide every
+  pip/make-installed extractor in `/usr/local/bin` — guaranteeing the
+  failed-`exec` forks above and benchmarking a degraded toolset. The
+  harness sets `PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`
+  explicitly; a baseline is only comparable when measured with the same
+  image/toolset (in particular, an external-tool baseline must not be
+  compared against a run whose image no longer ships that tool).
 - **All threads are included.** Callgrind runs with `EntryPoint::None` and
   `--collect-atstart=yes` (and no `--toggle-collect`), so counting starts at
   process start and every `--threads 4` worker thread is counted. With
