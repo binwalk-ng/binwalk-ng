@@ -103,7 +103,7 @@ RUN --mount=from=ghcr.io/astral-sh/uv:latest,source=/uv,target=/bin/uv \
     libpython3-dev \
     clang \
     && dpkg -i /tmp/sasquatch.deb \
-    && CC=clang uv pip install --system --break-system-packages uefi_firmware jefferson ubi-reader vmlinux-to-elf \
+    && CC=clang uv pip install --system --break-system-packages uefi_firmware ubi-reader vmlinux-to-elf \
     && uv cache clean --force \
     && apt-get purge clang -y \
     && apt autoremove -y \

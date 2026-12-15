@@ -38,6 +38,22 @@ if ! jq -e . "$COMPARE_JSON" >/dev/null 2>&1; then
   echo 'ERROR: comparison failed without writing compare.json' >&2
   exit 1
 fi
+
+# Merge the image/binary size section into compare.json (drives the PR
+# comment and the regression gate) and append it to the step summary.
+# The size baseline may not exist on the first run after this lands;
+# size-compare.py then reports informationally.
+if test -s target/bench/size.json; then
+  size_baseline_args=()
+  if git show origin/benchmark-baseline:size.json > target/bench/size-baseline.json 2>/dev/null; then
+    size_baseline_args=(--baseline target/bench/size-baseline.json)
+  fi
+  python3 scripts/size-compare.py \
+    --results target/bench/size.json \
+    "${size_baseline_args[@]}" \
+    --compare-json "$COMPARE_JSON" \
+    >> target/bench/workdir/report.md || true
+fi
 # Regressions are decided by fail-on-regressions.sh; this step only surfaces
 # the table in the job summary.
 {

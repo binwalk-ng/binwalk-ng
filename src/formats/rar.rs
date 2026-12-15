@@ -171,6 +171,26 @@ pub fn extract_rar(
 mod tests {
     use super::*;
 
+    /// Builds a stored (uncompressed) RAR 1.3 archive with a single entry,
+    /// using the supported `rars::Builder` API.
+    fn make_rar13_archive(name: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar13).store(true);
+        builder
+            .add_bytes(name.to_vec(), data.to_vec(), None, None)
+            .unwrap();
+        builder.to_bytes().unwrap()
+    }
+
+    /// Builds a stored (uncompressed) RAR 2.9 (v4 family) archive with a
+    /// single entry, using the supported `rars::Builder` API.
+    fn make_rar29_archive(name: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut builder = rars::Builder::new(rars::ArchiveVersion::Rar29).store(true);
+        builder
+            .add_bytes(name.to_vec(), data.to_vec(), None, None)
+            .unwrap();
+        builder.to_bytes().unwrap()
+    }
+
     #[test]
     fn parse_header_v4() {
         let data = b"Rar!\x1A\x07\x00";
@@ -206,19 +226,7 @@ mod tests {
 
     #[test]
     fn rar_parser_detects_rar13_at_offset_0() {
-        let entries = [rars::rar13::StoredEntry {
-            name: b"a.txt",
-            data: b"test",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
-        }];
-        let opts = rars::rar13::WriterOptions::new(
-            rars::ArchiveVersion::Rar13,
-            rars::FeatureSet::store_only(),
-        );
-        let bytes = rars::rar13::write_stored_archive(&entries, opts).unwrap();
+        let bytes = make_rar13_archive(b"a.txt", b"test");
         let result = rar_parser(&bytes, 0).unwrap();
         assert_eq!(result.offset, 0);
         assert_eq!(result.size, 0);
@@ -228,19 +236,7 @@ mod tests {
 
     #[test]
     fn rar_parser_detects_rar13_at_non_zero_offset() {
-        let entries = [rars::rar13::StoredEntry {
-            name: b"x.bin",
-            data: b"payload",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
-        }];
-        let opts = rars::rar13::WriterOptions::new(
-            rars::ArchiveVersion::Rar13,
-            rars::FeatureSet::store_only(),
-        );
-        let rar_bytes = rars::rar13::write_stored_archive(&entries, opts).unwrap();
+        let rar_bytes = make_rar13_archive(b"x.bin", b"payload");
         let mut container = b"LEADING_JUNK".to_vec();
         container.extend_from_slice(&rar_bytes);
         let result = rar_parser(&container, 12).unwrap();
@@ -300,20 +296,7 @@ mod tests {
 
     #[test]
     fn rar_parser_detects_v4_at_offset_0() {
-        let entries = [rars::rar15_40::StoredEntry {
-            name: b"a.txt",
-            data: b"test",
-            file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
-        }];
-        let opts = rars::rar15_40::WriterOptions::new(
-            rars::ArchiveVersion::Rar29,
-            rars::FeatureSet::store_only(),
-        );
-        let bytes = rars::rar15_40::write_stored_archive(&entries, opts).unwrap();
+        let bytes = make_rar29_archive(b"a.txt", b"test");
         let result = rar_parser(&bytes, 0).unwrap();
         assert_eq!(result.size, bytes.len());
         assert_eq!(result.confidence, CONFIDENCE_MEDIUM);
@@ -346,20 +329,7 @@ mod tests {
 
     #[test]
     fn rar_parser_detects_at_non_zero_offset() {
-        let entries = [rars::rar15_40::StoredEntry {
-            name: b"x.bin",
-            data: b"payload",
-            file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
-        }];
-        let opts = rars::rar15_40::WriterOptions::new(
-            rars::ArchiveVersion::Rar29,
-            rars::FeatureSet::store_only(),
-        );
-        let rar_bytes = rars::rar15_40::write_stored_archive(&entries, opts).unwrap();
+        let rar_bytes = make_rar29_archive(b"x.bin", b"payload");
         let mut container = b"LEADING_JUNK".to_vec();
         container.extend_from_slice(&rar_bytes);
         let result = rar_parser(&container, 12).unwrap();
@@ -369,20 +339,7 @@ mod tests {
 
     #[test]
     fn extract_rar_dry_run_v4() {
-        let entries = [rars::rar15_40::StoredEntry {
-            name: b"dry.txt",
-            data: b"dry run data",
-            file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
-        }];
-        let opts = rars::rar15_40::WriterOptions::new(
-            rars::ArchiveVersion::Rar29,
-            rars::FeatureSet::store_only(),
-        );
-        let bytes = rars::rar15_40::write_stored_archive(&entries, opts).unwrap();
+        let bytes = make_rar29_archive(b"dry.txt", b"dry run data");
         let result = extract_rar(&bytes, 0, None);
         assert!(result.success);
         assert_eq!(result.size, Some(bytes.len()));
@@ -413,19 +370,7 @@ mod tests {
 
     #[test]
     fn extract_rar_dry_run_rar13() {
-        let entries = [rars::rar13::StoredEntry {
-            name: b"dry.txt",
-            data: b"dry run data",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
-        }];
-        let opts = rars::rar13::WriterOptions::new(
-            rars::ArchiveVersion::Rar13,
-            rars::FeatureSet::store_only(),
-        );
-        let bytes = rars::rar13::write_stored_archive(&entries, opts).unwrap();
+        let bytes = make_rar13_archive(b"dry.txt", b"dry run data");
         let result = extract_rar(&bytes, 0, None);
         assert!(result.success);
         assert_eq!(result.size, None);
@@ -433,19 +378,7 @@ mod tests {
 
     #[test]
     fn extract_rar_with_write_rar13() {
-        let entries = [rars::rar13::StoredEntry {
-            name: b"out.txt",
-            data: b"hello from rar13",
-            file_time: 0,
-            file_attr: 0x20,
-            password: None,
-            file_comment: None,
-        }];
-        let opts = rars::rar13::WriterOptions::new(
-            rars::ArchiveVersion::Rar13,
-            rars::FeatureSet::store_only(),
-        );
-        let bytes = rars::rar13::write_stored_archive(&entries, opts).unwrap();
+        let bytes = make_rar13_archive(b"out.txt", b"hello from rar13");
         let dir = tempfile::tempdir().unwrap();
         let result = extract_rar(&bytes, 0, Some(dir.path()));
         assert!(result.success);
@@ -480,20 +413,7 @@ mod tests {
 
     #[test]
     fn extract_rar_with_write_v4() {
-        let entries = [rars::rar15_40::StoredEntry {
-            name: b"out.txt",
-            data: b"hello from rar",
-            file_time: 0,
-            file_attr: 0x20,
-            host_os: 3,
-            password: None,
-            file_comment: None,
-        }];
-        let opts = rars::rar15_40::WriterOptions::new(
-            rars::ArchiveVersion::Rar29,
-            rars::FeatureSet::store_only(),
-        );
-        let bytes = rars::rar15_40::write_stored_archive(&entries, opts).unwrap();
+        let bytes = make_rar29_archive(b"out.txt", b"hello from rar");
         let dir = tempfile::tempdir().unwrap();
         let result = extract_rar(&bytes, 0, Some(dir.path()));
         assert!(result.success);
