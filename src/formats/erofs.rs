@@ -3,12 +3,10 @@ use crate::extractors::{Chroot, ExtractionResult, Extractor, ExtractorType};
 use crate::signatures::{CONFIDENCE_HIGH, SignatureError, SignatureResult};
 use crate::structures::StructureError;
 use crc32c::crc32c_append;
-use fs_core::BlockRead;
-use fs_erofs::{FileType, Filesystem};
+use fs_erofs::{BorrowedFilesystem, FileType};
 use log::{error, warn};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LE, Unaligned};
 
 /// Human readable description
@@ -225,13 +223,13 @@ pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<EROFSHeader, StructureErr
 
 /// Streaming reader over an inode, bridging the crate's offset-based
 /// `read_file` API to `std::io::Read` so extraction is a plain `io::copy`.
-struct InodeReader<'a> {
-    fs: &'a Filesystem,
-    inode: &'a fs_erofs::Inode,
+struct InodeReader<'fs, 'image> {
+    fs: &'fs BorrowedFilesystem<'image>,
+    inode: &'fs fs_erofs::Inode,
     offset: u64,
 }
 
-impl std::io::Read for InodeReader<'_> {
+impl std::io::Read for InodeReader<'_, '_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.offset >= self.inode.size {
             return Ok(0);
@@ -246,7 +244,7 @@ impl std::io::Read for InodeReader<'_> {
     }
 }
 
-fn target_is_dir(fs: &Filesystem, parent_rel: &Path, target: &[u8]) -> bool {
+fn target_is_dir(fs: &BorrowedFilesystem<'_>, parent_rel: &Path, target: &[u8]) -> bool {
     let Ok(target_str) = std::str::from_utf8(target) else {
         return false;
     };
@@ -267,27 +265,6 @@ fn target_is_dir(fs: &Filesystem, parent_rel: &Path, target: &[u8]) -> bool {
     };
     fs.resolve_path(&path, true)
         .is_ok_and(|inode| inode.file_type() == FileType::Dir)
-}
-
-struct SliceDevice<'a>(&'a [u8]);
-
-impl BlockRead for SliceDevice<'_> {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), fs_core::Error> {
-        let short_read = || fs_core::Error::ShortRead {
-            offset,
-            want: buf.len(),
-            got: 0,
-        };
-        let start = usize::try_from(offset).map_err(|_| short_read())?;
-        let end = start.checked_add(buf.len()).ok_or_else(short_read)?;
-        let src = self.0.get(start..end).ok_or_else(short_read)?;
-        buf.copy_from_slice(src);
-        Ok(())
-    }
-
-    fn size_bytes(&self) -> u64 {
-        self.0.len() as u64
-    }
 }
 
 fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
@@ -358,11 +335,7 @@ pub fn extract_erofs(
     result.size = Some(image_size);
 
     let image = &erofs_data[..image_size];
-    let borrowed: Arc<dyn BlockRead + '_> = Arc::new(SliceDevice(image));
-    // SAFETY: `fs` is dropped before this function returns, while `image`
-    // borrows `file_data`, which outlives the call.
-    let device: Arc<dyn BlockRead> = unsafe { std::mem::transmute(borrowed) };
-    let fs = match Filesystem::open(device) {
+    let fs = match BorrowedFilesystem::open_slice(image) {
         Ok(fs) => fs,
         Err(e) => {
             error!("Failed to open EROFS image: {e}");
