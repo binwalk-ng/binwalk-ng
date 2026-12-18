@@ -25,6 +25,8 @@ All notable changes to binwalk-ng are recorded here. Versions up to and includin
 
 - QNX IFS images are detected and extracted without external tools, including
   bootable images, compressed images, and bare `imagefs` filesystems.
+- EROFS images are detected and extracted in-process, using the
+  [`rust-fs-erofs`](https://crates.io/crates/rust-fs-erofs) crate.
 - JFFS2 images are detected and extracted without external tools; little- and
   big-endian images with zlib, rtime, LZMA, and LZO compression are supported
   via the `jeffers` crate.
