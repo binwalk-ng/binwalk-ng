@@ -20,9 +20,15 @@ All notable changes to binwalk-ng are recorded here. Versions up to and includin
   `jffs2-root/` subdirectory, and device nodes are recorded as placeholder
   files (`c <major> <minor>` / `b <major> <minor>`) like the other
   archive extractors rather than real device nodes.
+- **`Binwalk::analyze` now returns `std::io::Result<AnalysisResults>`.** File
+  read errors are returned to the caller instead of being treated as empty
+  input.
 
 ### Features
 
+- The CLI now fails with a non-zero exit code and an error message when the
+  target file cannot be read, instead of reporting that no signatures were
+  detected.
 - QNX IFS images are detected and extracted without external tools, including
   bootable images, compressed images, and bare `imagefs` filesystems.
 - JFFS2 images are detected and extracted without external tools; little- and

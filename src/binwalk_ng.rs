@@ -1,7 +1,7 @@
 //! Primary Binwalk interface.
 
 use aho_corasick::AhoCorasick;
-use log::{debug, error, info, warn};
+use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -948,6 +948,10 @@ impl Binwalk {
 
     /// Analyze a file on disk and, if an extraction directory is provided, extract its contents.
     ///
+    /// ## Errors
+    ///
+    /// Returns an error if the target file cannot be opened or read.
+    ///
     /// ## Warning
     ///
     /// Extraction **deletes and recreates** a subdirectory of the extraction directory per
@@ -970,7 +974,9 @@ impl Binwalk {
     ///
     /// let binwalker = Binwalk::new();
     ///
-    /// let analysis_results = binwalker.analyze(&target_path, Some(extraction_directory.as_ref()));
+    /// let analysis_results = binwalker
+    ///     .analyze(&target_path, Some(extraction_directory.as_ref()))
+    ///     .expect("Failed to analyze file");
     ///
     /// assert_eq!(analysis_results.file_map.len(), 1);
     /// assert_eq!(analysis_results.extractions.len(),  1);
@@ -983,19 +989,12 @@ impl Binwalk {
         &self,
         target_file: impl AsRef<Path>,
         extract_to: Option<&Path>,
-    ) -> AnalysisResults {
+    ) -> std::io::Result<AnalysisResults> {
         let file_path = target_file.as_ref();
 
-        let file_data = read_or_map_file(file_path, self.mmap_usage);
-        let file_data: &[u8] = file_data
-            .as_ref()
-            .map(|data| data.as_ref())
-            .unwrap_or_else(|_| {
-                error!("Failed to read data from {}", file_path.display());
-                b""
-            });
+        let file_data = read_or_map_file(file_path, self.mmap_usage)?;
 
-        self.analyze_buf(file_data, file_path, extract_to)
+        Ok(self.analyze_buf(file_data.as_ref(), file_path, extract_to))
     }
 }
 
@@ -1033,6 +1032,13 @@ fn signature_result_auto_populate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn analyze_missing_file_returns_error() {
+        let binwalker = Binwalk::new();
+        let result = binwalker.analyze("/nonexistent/binwalk-test-file", None);
+        assert!(result.is_err());
+    }
 
     #[test]
     fn longest_zero_run_finds_runs_anywhere() {
