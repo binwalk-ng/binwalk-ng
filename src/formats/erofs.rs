@@ -2,13 +2,11 @@ use crate::common::epoch_to_string;
 use crate::extractors::{Chroot, ExtractionResult, Extractor, ExtractorType};
 use crate::signatures::{CONFIDENCE_HIGH, SignatureError, SignatureResult};
 use crate::structures::StructureError;
-use crc32c::crc32c_append;
-use fs_erofs::{BorrowedFilesystem, FileType};
+use fs_erofs::{BorrowedFilesystem, EROFS_FEATURE_COMPAT_SB_CHKSUM, FileType, Superblock};
 use log::{error, warn};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use zerocopy::{FromBytes, Immutable, KnownLayout, LE, Unaligned};
 
 /// Human readable description
 pub const DESCRIPTION: &str = "EROFS filesystem";
@@ -24,17 +22,9 @@ const SUPERBLOCK_OFFSET: usize = 1024;
 /// Minimum superblock size in bytes
 const SUPERBLOCK_SIZE: usize = 128;
 
-/// Minimum supported block size bits (512 bytes)
-const MIN_BLOCK_BITS: u8 = 9;
-
-/// Maximum sane block size bits (64 KiB)
-const MAX_BLOCK_BITS: u8 = 16;
-
-/// feature_compat: superblock checksum is present
-const EROFS_FEATURE_COMPAT_SB_CHKSUM: u32 = 0x0000_0001;
-
-/// Read/write buffer size for regular-file contents. Larger reads amortize
-/// the crate reopening a compressed inode's index on every `read_file` call.
+/// Read/write buffer size for regular-file contents. The crate's streaming
+/// reader keeps a compressed inode's index open across calls; a larger buffer
+/// still amortizes per-call overhead and file writes.
 const FILE_READ_CHUNK_SIZE: usize = 256 * 1024;
 
 /// Parse and validate an EROFS image
@@ -108,72 +98,17 @@ pub struct EROFSHeader {
     pub volume_name: String,
 }
 
-#[derive(FromBytes, KnownLayout, Unaligned, Immutable)]
-#[repr(C, packed)]
-struct EROFSSuperBlock {
-    magic: zerocopy::U32<LE>,
-    checksum: zerocopy::U32<LE>,
-    feature_compat: zerocopy::U32<LE>,
-    blkszbits: u8,
-    sb_extslots: u8,
-    root_nid: zerocopy::U16<LE>,
-    inos: zerocopy::U64<LE>,
-    build_time: zerocopy::I64<LE>,
-    build_time_nsec: zerocopy::U32<LE>,
-    blocks: zerocopy::U32<LE>,
-    meta_blkaddr: zerocopy::U32<LE>,
-    xattr_blkaddr: zerocopy::U32<LE>,
-    uuid: [u8; 16],
-    volume_name: [u8; 16],
-    feature_incompat: zerocopy::U32<LE>,
-    compr_algs: zerocopy::U16<LE>,
-    extra_devices: zerocopy::U16<LE>,
-    devt_slotoff: zerocopy::U16<LE>,
-    dirblkbits: u8,
-    xattr_prefix_count: u8,
-    xattr_prefix_start: zerocopy::U32<LE>,
-    packed_nid: zerocopy::U64<LE>,
-    xattr_filter_reserved: u8,
-    reserved: [u8; 3],
-    build_time_add: zerocopy::U32<LE>,
-    root_nid_wide: zerocopy::U64<LE>,
-    reserved2: zerocopy::U64<LE>,
-}
-
-// The on-disk superblock is 128 bytes; pin the struct to the layout the format
-// specifies so reshuffling the fields cannot silently change it.
-const _: () = assert!(
-    std::mem::size_of::<EROFSSuperBlock>() == SUPERBLOCK_SIZE,
-    "Superblock struct must match the on-disk EROFS superblock size"
-);
-
 /// Parse an EROFS superblock
 pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<EROFSHeader, StructureError> {
-    const EXPECTED_MAGIC: u32 = 0xE0F5_E1E2;
-
-    let sb_offset_end = SUPERBLOCK_OFFSET + SUPERBLOCK_SIZE;
     let sb_data = erofs_data
-        .get(SUPERBLOCK_OFFSET..sb_offset_end)
+        .get(SUPERBLOCK_OFFSET..SUPERBLOCK_OFFSET + SUPERBLOCK_SIZE)
         .ok_or(StructureError)?;
 
-    let (sb, _) = EROFSSuperBlock::ref_from_prefix(sb_data).map_err(|_| StructureError)?;
+    // The crate validates magic, block size bits, and directory block bits.
+    let sb = Superblock::parse(sb_data).map_err(|_| StructureError)?;
 
-    if sb.magic.get() != EXPECTED_MAGIC {
-        return Err(StructureError);
-    }
-
-    if !(MIN_BLOCK_BITS..=MAX_BLOCK_BITS).contains(&sb.blkszbits) {
-        return Err(StructureError);
-    }
-
-    // The reader only supports directory blocks matching the filesystem
-    // block size, and the kernel refuses every nonzero value too.
-    if sb.dirblkbits != 0 {
-        return Err(StructureError);
-    }
-
-    let block_size = 1usize << sb.blkszbits;
-    let block_count = sb.blocks.get() as usize;
+    let block_size = usize::try_from(sb.block_size()).map_err(|_| StructureError)?;
+    let block_count = sb.blocks as usize;
 
     // `blocks` may be 0 in dynamically generated images; size is then unknown.
     let image_size = if block_count == 0 {
@@ -186,16 +121,11 @@ pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<EROFSHeader, StructureErr
         Some(size)
     };
 
-    // Verify the superblock checksum only when the feature bit is set.
-    // The stored value is !crc32c over the bytes from the superblock to the
-    // end of its block (the whole block when block_size <= SUPERBLOCK_OFFSET),
-    // with the checksum field zeroed.
-    if sb.feature_compat.get() & EROFS_FEATURE_COMPAT_SB_CHKSUM != 0 {
-        let checksum_len = if block_size > SUPERBLOCK_OFFSET {
-            block_size - SUPERBLOCK_OFFSET
-        } else {
-            block_size
-        };
+    // Verify the superblock checksum only when the feature bit is set. The
+    // crate streams the CRC32C over the range from the superblock to the end
+    // of its block without copying it, treating the checksum field as zero.
+    if sb.feature_compat & EROFS_FEATURE_COMPAT_SB_CHKSUM != 0 {
+        let checksum_len = sb.checksum_span_len();
 
         if let Some(size) = image_size
             && SUPERBLOCK_OFFSET + checksum_len > size
@@ -206,10 +136,7 @@ pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<EROFSHeader, StructureErr
         let checksum_data = erofs_data
             .get(SUPERBLOCK_OFFSET..SUPERBLOCK_OFFSET + checksum_len)
             .ok_or(StructureError)?;
-        let mut checksum = crc32c_append(0, &checksum_data[..4]);
-        checksum = crc32c_append(checksum, &[0, 0, 0, 0]);
-        checksum = crc32c_append(checksum, &checksum_data[8..]);
-        if !checksum != sb.checksum.get() {
+        if !sb.verify_checksum(checksum_data) {
             return Err(StructureError);
         }
     }
@@ -218,45 +145,50 @@ pub fn parse_erofs_header(erofs_data: &[u8]) -> Result<EROFSHeader, StructureErr
 
     let build_time = sb
         .build_time
-        .get()
-        .checked_add(i64::from(sb.build_time_add.get()))
-        .unwrap_or_else(|| sb.build_time.get());
+        .cast_signed()
+        .checked_add(i64::from(sb.build_time_add))
+        .unwrap_or_else(|| sb.build_time.cast_signed());
 
     Ok(EROFSHeader {
         block_size,
         block_count,
         image_size,
-        inode_count: sb.inos.get(),
+        inode_count: sb.inos,
         build_time,
         volume_name,
     })
 }
 
-/// Copy an inode's logical contents into `writer` in chunks using the
-/// crate's offset-based `read_file` API. `buf` is caller-owned so a single
-/// buffer can be reused across every file in the image instead of allocating
-/// one per file.
+/// Copy an inode's logical contents into `writer` using the crate's
+/// long-lived streaming reader, which keeps a compressed inode's index open
+/// and reuses one block buffer across chunks. `buf` is caller-owned so a
+/// single buffer can be reused across every file in the image.
 fn copy_inode_contents(
     fs: &BorrowedFilesystem<'_>,
     inode: &fs_erofs::Inode,
     writer: &mut impl Write,
     buf: &mut [u8],
 ) -> std::io::Result<()> {
-    let mut offset = 0u64;
-    while offset < inode.size {
-        let want = usize::try_from(inode.size - offset)
-            .unwrap_or(usize::MAX)
-            .min(buf.len());
-        if want == 0 {
-            return Err(std::io::Error::other(
-                "empty read buffer for non-empty EROFS file",
-            ));
-        }
-        let chunk = &mut buf[..want];
-        fs.read_file(inode, offset, chunk)
+    if inode.size == 0 {
+        return Ok(());
+    }
+    if buf.is_empty() {
+        return Err(std::io::Error::other(
+            "empty read buffer for non-empty EROFS file",
+        ));
+    }
+
+    let mut reader = fs
+        .reader(inode)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    loop {
+        let n = reader
+            .read(buf)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        writer.write_all(chunk)?;
-        offset += want as u64;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
     }
     Ok(())
 }
