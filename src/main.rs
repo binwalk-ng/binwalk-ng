@@ -115,6 +115,12 @@ fn main() -> ExitCode {
         }
     };
 
+    // Fail before creating an extraction directory or symlink if the target is missing.
+    if let Err(e) = fs::metadata(&target_file) {
+        error!("Failed to read '{}': {e}", target_file.display());
+        return ExitCode::FAILURE;
+    }
+
     /*
      * If extraction or data carving was requested, everything is written to the output
      * directory. Analyze a symlink to the target file inside that directory, so that all
@@ -207,6 +213,7 @@ fn main() -> ExitCode {
     let mut target_files = vec![target_file.clone()];
     let mut outstanding_files = 0u64;
     let mut next_progress = time::Instant::now() + PROGRESS_INTERVAL;
+    let mut had_error = false;
     /*
      * Main loop.
      * Loop until all pending thread jobs are complete and there are no more files in the queue.
@@ -227,16 +234,22 @@ fn main() -> ExitCode {
         }
 
         debug_assert!(target_files.is_empty() && outstanding_files > 0);
-        if let Ok(results) =
+        if let Ok(outcome) =
             worker_rx.recv_timeout(next_progress.saturating_duration_since(time::Instant::now()))
         {
-            process_analysis_results(
-                results,
-                &mut file_count,
-                &mut json_logger,
-                flags,
-                &mut target_files,
-            );
+            match outcome {
+                WorkerOutcome::Analyzed(results) => process_analysis_results(
+                    results,
+                    &mut file_count,
+                    &mut json_logger,
+                    flags,
+                    &mut target_files,
+                ),
+                WorkerOutcome::ReadError { file_path, error } => {
+                    error!("Failed to read '{}': {error}", file_path.display());
+                    had_error = true;
+                }
+            }
             outstanding_files -= 1;
         }
         if time::Instant::now() >= next_progress {
@@ -273,7 +286,11 @@ fn main() -> ExitCode {
         );
     }
 
-    ExitCode::SUCCESS
+    if had_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// Initializes the extraction output directory, creating it if it does not already exist,
@@ -411,6 +428,15 @@ fn should_display(verbosity: Verbosity, results: &AnalysisResults, file_count: u
     }
 }
 
+/// Result sent from an analysis worker back to the main thread.
+enum WorkerOutcome {
+    Analyzed(AnalysisResults),
+    ReadError {
+        file_path: PathBuf,
+        error: std::io::Error,
+    },
+}
+
 #[derive(Clone, Copy)]
 struct AnalysisFlags {
     verbosity: Verbosity,
@@ -465,18 +491,26 @@ fn spawn_worker(
     target_file: PathBuf,
     do_extraction: bool,
     do_carve: bool,
-    worker_tx: mpsc::Sender<AnalysisResults>,
+    worker_tx: mpsc::Sender<WorkerOutcome>,
 ) {
     pool.spawn(move || {
         // Read in file data
-        let file_data = common::read_or_map_file(&target_file, bw.mmap_usage());
-        let file_data: &[u8] = file_data
-            .as_ref()
-            .map(|data| data.as_ref())
-            .unwrap_or_else(|_| {
-                error!("Failed to read {} data", target_file.display());
-                b""
-            });
+        let file_data = match common::read_or_map_file(&target_file, bw.mmap_usage()) {
+            Ok(data) => data,
+            Err(error) => {
+                if let Err(e) = worker_tx.send(WorkerOutcome::ReadError {
+                    file_path: target_file.clone(),
+                    error,
+                }) {
+                    error!(
+                        "Worker thread for {} failed to send read error back to main thread: {e}",
+                        target_file.display()
+                    );
+                }
+                return;
+            }
+        };
+        let file_data: &[u8] = file_data.as_ref();
 
         // Analyze target file, with extraction, if specified
         let mut extract_to = None;
@@ -506,7 +540,7 @@ fn spawn_worker(
         }
 
         // Report file results back to main thread
-        if let Err(e) = worker_tx.send(results) {
+        if let Err(e) = worker_tx.send(WorkerOutcome::Analyzed(results)) {
             error!(
                 "Worker thread for {} failed to send results back to main thread: {e}",
                 target_file.display()

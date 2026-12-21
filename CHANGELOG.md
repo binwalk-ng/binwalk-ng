@@ -12,24 +12,35 @@ All notable changes to binwalk-ng are recorded here. Versions up to and includin
   [`qnx-ifs`](https://crates.io/crates/qnx-ifs) crate. The public
   `extractors::dumpifs` module and the
   `formats::qnx::IFSHeader`/`parse_ifs_header` helpers are removed.
-- **JFFS2 extraction is now internal.** The external `jefferson` Python utility
-  is no longer used (and is no longer installed by the Dockerfile); images are
-  scanned, reconstructed, and extracted in-process with the
-  [`jeffers`](https://crates.io/crates/jeffers) crate. Extracted
-  files now land directly in the extraction directory instead of a
-  `jffs2-root/` subdirectory, and device nodes are recorded as placeholder
-  files (`c <major> <minor>` / `b <major> <minor>`) like the other
-  archive extractors rather than real device nodes.
+- **JFFS2 extraction is now internal.** The external `jefferson` utility is
+  replaced by in-process extraction with the
+  [`jeffers`](https://crates.io/crates/jeffers) crate. Extracted files now land
+  directly in the extraction directory instead of a `jffs2-root/`
+  subdirectory, and device nodes are placeholder files (`c <major> <minor>` /
+  `b <major> <minor>`).
+- **`Binwalk::analyze` now returns `std::io::Result<AnalysisResults>`.** File
+  read errors are returned to the caller instead of being treated as empty
+  input.
 
 ### Features
 
+- The CLI now fails with a non-zero exit code and an error message when the
+  target file cannot be read, instead of reporting that no signatures were
+  detected.
 - QNX IFS images are detected and extracted without external tools, including
   bootable images, compressed images, and bare `imagefs` filesystems.
+  Non-UTF-8 paths are extracted byte-exactly.
 - EROFS images are detected and extracted in-process, using the
   [`rust-fs-erofs`](https://crates.io/crates/rust-fs-erofs) crate.
-- JFFS2 images are detected and extracted without external tools; little- and
-  big-endian images with zlib, rtime, LZMA, and LZO compression are supported
-  via the `jeffers` crate.
+- JFFS2 images are detected and extracted without external tools, supporting
+  little- and big-endian images with zlib, rtime, LZMA, and LZO compression.
+- **MINIFS images** are detected and extracted, including decompression of
+  compressed chunks, with bounds-checked tables and a cap on extracted size.
+
+### Bug fixes
+
+- DTB extraction now stops cleanly when a node token or property header is
+  truncated, instead of hanging.
 
 ## 4.0.0 — 2026-09-29
 

@@ -13,6 +13,7 @@ use binwalk_ng::AnalysisResults;
 const STDOUT: &str = "-";
 const JSON_LIST_START: &str = "[\n";
 const JSON_LIST_END: &str = "\n]\n";
+const JSON_LIST_EMPTY: &str = "[]\n";
 const JSON_LIST_SEP: &str = ",\n";
 
 #[derive(Debug, Serialize)]
@@ -60,7 +61,11 @@ impl JsonLogger {
     }
 
     pub fn close(&mut self) {
-        self.write_json(JSON_LIST_END);
+        if self.json_file_initialized {
+            self.write_json(JSON_LIST_END);
+        } else {
+            self.write_json(JSON_LIST_EMPTY);
+        }
 
         // Ensure all buffered JSON data and the closing list marker are flushed to the log
         if let Some(writer) = &mut self.writer
@@ -106,5 +111,34 @@ impl JsonLogger {
         if let Err(e) = writer.flush() {
             error!("Failed to flush JSON log file: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_without_entries_writes_empty_json_list() {
+        let log_file = tempfile::NamedTempFile::new().unwrap();
+        let mut logger = JsonLogger::new(Some(log_file.path()));
+        logger.close();
+
+        let contents = fs::read_to_string(log_file.path()).unwrap();
+        assert_eq!(contents, "[]\n");
+        assert!(serde_json::from_str::<Vec<serde_json::Value>>(&contents).is_ok());
+    }
+
+    #[test]
+    fn close_after_entry_preserves_json_list() {
+        let log_file = tempfile::NamedTempFile::new().unwrap();
+        let mut logger = JsonLogger::new(Some(log_file.path()));
+        let results = AnalysisResults::default();
+        logger.log(JSONType::Analysis(&results));
+        logger.close();
+
+        let contents = fs::read_to_string(log_file.path()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&contents).unwrap();
+        assert_eq!(parsed.as_array().map(Vec::len), Some(1));
     }
 }

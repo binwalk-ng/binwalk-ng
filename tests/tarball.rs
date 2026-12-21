@@ -277,7 +277,9 @@ fn extraction_contains_hostile_entries() {
         .include("tarball")
         .build()
         .expect("Binwalk initialization failed");
-    let results = binwalker.analyze(input.path(), Some(output_directory.path()));
+    let results = binwalker
+        .analyze(input.path(), Some(output_directory.path()))
+        .expect("Failed to analyze file");
 
     // One signature at offset 0; extraction succeeds despite the hostile entries.
     assert_eq!(results.file_map.len(), 1);
