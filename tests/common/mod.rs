@@ -106,7 +106,9 @@ pub fn trailing_data_test(signature_filter: &str, file_name: &str) {
         .build()
         .expect("Binwalk initialization failed");
 
-    let results = binwalker.analyze(tmp.path(), Some(output_directory.path()));
+    let results = binwalker
+        .analyze(tmp.path(), Some(output_directory.path()))
+        .expect("Failed to analyze file");
 
     // Assert that there was a valid signature and successful extraction at offset 0
     assert_eq!(results.file_map.len(), 1, "expected one signature result");
@@ -136,7 +138,9 @@ pub fn run_binwalk(signature_filter: &str, file_name: impl AsRef<Path>) -> Analy
         .build()
         .expect("Binwalk initialization failed");
 
-    binwalker.analyze(&file_path, Some(output_directory.path()))
+    binwalker
+        .analyze(&file_path, Some(output_directory.path()))
+        .expect("Failed to analyze file")
 }
 
 /// Run Binwalk with extraction and check the extracted tree with `checker`.
@@ -158,7 +162,9 @@ pub fn extract_and_verify(
         .include(signature_filter)
         .build()
         .expect("Binwalk initialization failed");
-    let results = binwalker.analyze(&file_path, Some(output_dir.path()));
+    let results = binwalker
+        .analyze(&file_path, Some(output_dir.path()))
+        .expect("Failed to analyze file");
 
     assert!(!results.file_map.is_empty(), "'{display}': no signatures");
 

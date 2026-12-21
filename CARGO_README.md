@@ -13,10 +13,9 @@ build-essential liblzma-dev
 ```
 
 Full extraction support requires additional system and Python dependencies, because
-binwalk delegates extraction of many formats to external tools. Run
-`dependencies/ubuntu.sh` (Debian/Ubuntu) to install them; see
-[dependencies/README.md](https://github.com/binwalk-ng/binwalk-ng/blob/main/dependencies/README.md)
-for the other supported platforms.
+binwalk delegates extraction of many formats to external tools. See the
+[dependency scripts](https://github.com/binwalk-ng/binwalk-ng/tree/main/dependencies)
+(e.g. `ubuntu.sh` for Debian/Ubuntu).
 
 ## Example
 

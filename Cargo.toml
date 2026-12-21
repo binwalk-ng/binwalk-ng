@@ -8,6 +8,11 @@ readme = "CARGO_README.md"
 repository = "https://github.com/binwalk-ng/binwalk-ng"
 description = "Analyzes data for embedded file types"
 keywords = ["analysis", "binwalk", "firmware"]
+include = [
+  "/src/**",
+  "/CARGO_README.md",
+  "/LICENSE",
+]
 categories = [
   "command-line-utilities",
   "filesystem",

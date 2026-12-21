@@ -1,5 +1,7 @@
 # binwalk-ng
 
+[![Crates.io](https://img.shields.io/crates/v/binwalk-ng.svg)](https://crates.io/crates/binwalk-ng)
+
 A firmware analysis tool, focused on speed and efficiency. Identifies and extracts files and data embedded inside other files — compressed archives, file systems, boot images, executables, and more.
 
 This repository is a fork of the [ReFirmLabs/binwalk](https://github.com/ReFirmLabs/binwalk) project.
