@@ -358,6 +358,17 @@ pub fn patterns() -> Vec<signatures::Signature> {
             description: formats::ext::DESCRIPTION.to_string(),
             extractor: Some(extractors::tsk::tsk_extractor()),
         },
+        // EROFS
+        signatures::Signature {
+            name: "erofs".to_string(),
+            short: false,
+            magic_offset: 0,
+            always_display: false,
+            magic: formats::erofs::erofs_magic(),
+            parser: formats::erofs::erofs_parser,
+            description: formats::erofs::DESCRIPTION.to_string(),
+            extractor: Some(formats::erofs::erofs_extractor()),
+        },
         // CAB archive
         signatures::Signature {
             name: "cab".to_string(),
