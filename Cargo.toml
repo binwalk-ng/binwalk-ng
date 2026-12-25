@@ -85,7 +85,7 @@ features = [
 ]
 
 [dev-dependencies]
-gungraun = "0.20.1"
+gungraun = "0.20.2"
 insta = { version = "1.49.0", features = ["redactions", "yaml"] }
 tempfile = "3.27.0"
 
