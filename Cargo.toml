@@ -55,7 +55,7 @@ jeffers = { version = "0.1.1", default-features = false }
 jiff = "1.1.1"
 liblzma = "0.4.9"
 log = "0.4.35"
-lz4_flex = "0.14.2"
+lz4_flex = "1.0.1"
 lzfse = "0.2.0"
 md-5 = "0.11.0"
 memchr = "2.8.4"
